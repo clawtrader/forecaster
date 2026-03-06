@@ -8,6 +8,7 @@ import math
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -323,22 +324,24 @@ class PolymarketMarketChannel:
                         f"market_ws_connected subscribed_assets={len(subscribe_payload['assets_ids'])}"
                     )
                     ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
-                    async for raw in websocket:
-                        parsed = parse_market_ws_events(raw)
-                        events = [event for event in parsed if event.token_id in self._token_id_set]
-                        dropped_count = len(parsed) - len(events)
-                        if self._log_events and dropped_count > 0:
-                            self._log(f"market_ws_event_dropped count={dropped_count}")
-                        if self._log_events and events:
+                    try:
+                        async for raw in websocket:
+                            parsed = parse_market_ws_events(raw)
+                            events = [event for event in parsed if event.token_id in self._token_id_set]
+                            dropped_count = len(parsed) - len(events)
+                            if self._log_events and dropped_count > 0:
+                                self._log(f"market_ws_event_dropped count={dropped_count}")
+                            if self._log_events and events:
+                                for event in events:
+                                    self._log(
+                                        "market_ws_event "
+                                        f"token={event.token_id} bid={event.best_bid} ask={event.best_ask} "
+                                        f"as_of={event.as_of_utc}"
+                                    )
                             for event in events:
-                                self._log(
-                                    "market_ws_event "
-                                    f"token={event.token_id} bid={event.best_bid} ask={event.best_ask} "
-                                    f"as_of={event.as_of_utc}"
-                                )
-                        for event in events:
-                            on_event(event)
-                    ping_task.cancel()
+                                on_event(event)
+                    finally:
+                        await _cancel_task(ping_task)
                 delay = 1.0
             except Exception as exc:  # pragma: no cover - network path
                 self._log(f"market_ws_disconnected error={type(exc).__name__} message={exc}")
@@ -402,18 +405,20 @@ class PolymarketUserChannel:
                         f"user_ws_connected subscribed_markets={len(subscribe_payload['markets'])}"
                     )
                     ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
-                    async for raw in websocket:
-                        fills = parse_user_fill_events(raw)
-                        if self._log_events and fills:
+                    try:
+                        async for raw in websocket:
+                            fills = parse_user_fill_events(raw)
+                            if self._log_events and fills:
+                                for fill in fills:
+                                    self._log(
+                                        "user_ws_fill_event "
+                                        f"token={fill.token_id} side={fill.side} size={fill.size:.4f} "
+                                        f"order_id={fill.order_id}"
+                                    )
                             for fill in fills:
-                                self._log(
-                                    "user_ws_fill_event "
-                                    f"token={fill.token_id} side={fill.side} size={fill.size:.4f} "
-                                    f"order_id={fill.order_id}"
-                                )
-                        for fill in fills:
-                            on_fill(fill)
-                    ping_task.cancel()
+                                on_fill(fill)
+                    finally:
+                        await _cancel_task(ping_task)
                 delay = 1.0
             except Exception as exc:  # pragma: no cover - network path
                 self._log(f"user_ws_disconnected error={type(exc).__name__} message={exc}")
@@ -635,6 +640,13 @@ class ReactiveModeEngine:
     async def _handle_weather_high(self, event: WeatherHighEvent) -> None:
         if event.station_code != self.config.station_code:
             return
+        source = event.source.strip().lower()
+        if source != "new_high":
+            self._log(
+                "weather_event_ignored "
+                f"station={event.station_code} source={event.source}"
+            )
+            return
         value_native = _convert_units(
             event.value, from_units=event.units, to_units=self._station_units
         )
@@ -772,7 +784,22 @@ class ReactiveModeEngine:
 async def _ping_loop(websocket: Any, *, stop: asyncio.Event) -> None:
     while not stop.is_set():
         await asyncio.sleep(10.0)
-        await websocket.send("PING")
+        try:
+            await websocket.send("PING")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - network path
+            if type(exc).__name__ in {"ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError"}:
+                return
+            raise
+
+
+async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+    if task is None:
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
 
 
 def parse_market_ws_events(raw: str) -> list[MarketBookEvent]:

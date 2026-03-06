@@ -65,7 +65,7 @@ def test_reactive_rotates_position_on_new_high() -> None:
                 station_code="EGLC",
                 value=15.2,
                 units="celsius",
-                source="test",
+                source="new_high",
             )
         )
     )
@@ -108,7 +108,7 @@ def test_reactive_skips_buy_when_edge_is_too_small() -> None:
                 station_code="EGLC",
                 value=16.3,
                 units="celsius",
-                source="test",
+                source="new_high",
             )
         )
     )
@@ -185,6 +185,61 @@ def test_reactive_holds_us_bucket_until_invalidated() -> None:
     assert gateway.placed_buys
     assert gateway.placed_buys[0][0] == "token-42"
     assert engine.held_bucket == 42
+    assert engine.held_size == 1.5
+
+
+def test_reactive_ignores_observation_events_for_rebalance() -> None:
+    gateway = InMemoryReactiveExecutionGateway()
+    gateway.set_book("token-40", bid=0.58, ask=0.62)
+    gateway.set_book("token-42", bid=0.36, ask=0.40)
+
+    def fake_forecast_provider(**_kwargs: object) -> EntryBucketRecommendation:
+        return EntryBucketRecommendation(
+            station_code="KLGA",
+            station_units="fahrenheit",
+            station_timezone="America/New_York",
+            target_local_date="2026-03-06",
+            as_of_utc=datetime(2026, 3, 6, 12, 0, tzinfo=UTC).isoformat(),
+            current_high=40.0,
+            recommended_bucket=42,
+            expected_high=42.0,
+            model_highs=(),
+            models_missing=(),
+            bucket_probabilities=((42, 0.61), (40, 0.39)),
+        )
+
+    engine = ReactiveModeEngine(
+        ReactiveEngineConfig(
+            condition_id="cond-us",
+            station_code="KLGA",
+            wethr_api_key="test-key",
+            bucket_token_ids={40: "token-40", 42: "token-42"},
+            held_bucket=40,
+            held_size=1.5,
+            order_size=1.5,
+            min_edge=0.01,
+        ),
+        execution_gateway=gateway,
+        forecast_provider=fake_forecast_provider,
+        logger=lambda _msg: None,
+    )
+
+    asyncio.run(engine.initialize())
+    asyncio.run(
+        engine._handle_weather_high(  # noqa: SLF001
+            WeatherHighEvent(
+                station_code="KLGA",
+                value=42.0,
+                units="fahrenheit",
+                source="observation",
+            )
+        )
+    )
+
+    assert gateway.canceled_markets == []
+    assert gateway.placed_sells == []
+    assert gateway.placed_buys == []
+    assert engine.held_bucket == 40
     assert engine.held_size == 1.5
 
 
