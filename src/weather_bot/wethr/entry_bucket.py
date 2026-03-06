@@ -11,7 +11,11 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from weather_bot.wethr.stations import station_timezones_by_code
+from weather_bot.wethr.stations import (
+    station_codes,
+    station_timezones_by_code,
+    station_units_by_code,
+)
 
 DEFAULT_WETHR_FORECASTS_URL = "https://wethr.net/api/v2/forecasts.php"
 FOCUS_ENTRY_STATIONS = ("EGLC", "LFPG", "EDDM")
@@ -24,6 +28,71 @@ ENTRY_MODELS_00Z = (
     "UKMO",
     "ARPEGE",
 )
+INTERNATIONAL_MODEL_RUN_SCHEDULE: dict[str, set[int]] = {
+    "GEFS": {0},
+    "ECMWF-IFS": {0},
+    "ICON": {0},
+    "GEM-GDPS": {0},
+    "JMA": {0},
+    "UKMO": {0},
+    "ARPEGE": {0},
+}
+US_MODEL_RUN_SCHEDULE: dict[str, set[int]] = {
+    "GFS": {6},
+    "HRRR": {13},
+    "NAM": {6},
+    "NBM": {12},
+    "GEFS": {6},
+    "ECMWF-IFS": {0},
+    "ICON": {0},
+    "GEM-GDPS": {0},
+    "JMA": {0},
+    "UKMO": {6},
+    "ARPEGE": {0},
+    "RAP": {12},
+    "GFS-MOS": {6},
+    "NBS-MOS": {12},
+    "NAM-MOS": {0},
+    "LAV-MOS": {13},
+    "HRRR_PREV": {12},
+}
+EXTRA_STATION_TIMEZONES: dict[str, str] = {
+    # Keep support for stations available in Wethr but not in local trading reference set.
+    "NZWN": "Pacific/Auckland",
+}
+SUPPORTED_FORECAST_MODELS: frozenset[str] = frozenset(
+    {
+        "ARPEGE",
+        "ECMWF-IFS",
+        "GEFS",
+        "GEM-GDPS",
+        "GEM-HRDPS",
+        "GFS",
+        "GFS-MOS",
+        "HRRR",
+        "ICON",
+        "JMA",
+        "LAV-MOS",
+        "NAM",
+        "NAM-MOS",
+        "NAM4KM",
+        "NBM",
+        "NBS-MOS",
+        "RAP",
+        "UKMO",
+        # Local pseudo-model alias for selecting prior HRRR run window.
+        "HRRR_PREV",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRunSpec:
+    """Model filter definition including allowed run-time hours."""
+
+    key: str
+    api_model: str
+    run_hours_utc: frozenset[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +101,7 @@ class ModelHigh:
 
     model: str
     run_time_utc: str
-    high_c: float
+    high: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,12 +109,13 @@ class EntryBucketRecommendation:
     """Recommendation payload for first-entry bucket selection."""
 
     station_code: str
+    station_units: str
     station_timezone: str
     target_local_date: str
     as_of_utc: str
-    current_high_c: float | None
-    recommended_bucket_c: int | None
-    expected_high_c: float | None
+    current_high: float | None
+    recommended_bucket: int | None
+    expected_high: float | None
     model_highs: tuple[ModelHigh, ...]
     models_missing: tuple[str, ...]
     bucket_probabilities: tuple[tuple[int, float], ...]
@@ -57,7 +127,7 @@ def recommend_entry_bucket_from_api(
     station_code: str,
     target_local_date: str | date | None = None,
     as_of_utc: datetime | None = None,
-    models: Iterable[str] = ENTRY_MODELS_00Z,
+    models: Iterable[str] | str | None = None,
     sigma_c: float = 0.9,
     forecasts_url: str = DEFAULT_WETHR_FORECASTS_URL,
     timeout_seconds: float = 20.0,
@@ -65,6 +135,7 @@ def recommend_entry_bucket_from_api(
     """Fetch forecasts for one station/day and compute entry bucket recommendation."""
 
     station_tz = _station_timezone(station_code)
+    station_units = _station_units(station_code)
     now_utc = _to_utc_datetime(as_of_utc or datetime.now(UTC))
     local_day = _resolve_local_date(target_local_date, station_tz, now_utc)
     start_utc, end_utc = _utc_window_for_local_day(local_day, station_tz)
@@ -77,7 +148,7 @@ def recommend_entry_bucket_from_api(
         forecasts_url=forecasts_url,
         timeout_seconds=timeout_seconds,
     )
-    current_high_c = fetch_current_high_c(
+    current_high = fetch_current_high_native(
         api_key=api_key,
         station_code=station_code,
         timeout_seconds=timeout_seconds,
@@ -89,7 +160,8 @@ def recommend_entry_bucket_from_api(
         as_of_utc=now_utc,
         models=models,
         sigma_c=sigma_c,
-        current_high_c=current_high_c,
+        current_high=current_high,
+        station_units=station_units,
     )
 
 
@@ -98,7 +170,7 @@ def recommend_for_focus_stations(
     api_key: str,
     target_local_date: str | date | None = None,
     as_of_utc: datetime | None = None,
-    models: Iterable[str] = ENTRY_MODELS_00Z,
+    models: Iterable[str] | str | None = None,
     sigma_c: float = 0.9,
     forecasts_url: str = DEFAULT_WETHR_FORECASTS_URL,
     timeout_seconds: float = 20.0,
@@ -160,76 +232,82 @@ def build_entry_bucket_recommendation_from_rows(
     forecast_rows: Iterable[Mapping[str, Any]],
     target_local_date: str | date,
     as_of_utc: datetime,
-    models: Iterable[str] = ENTRY_MODELS_00Z,
+    models: Iterable[str] | str | None = None,
     sigma_c: float = 0.9,
-    current_high_c: float | None = None,
+    current_high: float | None = None,
+    station_units: str | None = None,
 ) -> EntryBucketRecommendation:
     """Build recommendation from forecast rows already fetched from API."""
 
     station_tz = _station_timezone(station_code)
+    resolved_units = (station_units or _station_units(station_code)).lower()
     target_day = _resolve_local_date(target_local_date, station_tz, as_of_utc)
-    model_list = tuple(model.strip().upper() for model in models if model.strip())
+    model_specs = _resolve_model_specs(station_code, models=models)
+    model_keys = tuple(spec.key for spec in model_specs)
     as_of = _to_utc_datetime(as_of_utc)
 
     per_model: dict[str, tuple[datetime, float]] = {}
     for row in forecast_rows:
-        model = str(row.get("model", "")).strip().upper()
-        if model not in model_list:
-            continue
+        api_model = str(row.get("model", "")).strip().upper()
 
         run_time_utc = _parse_datetime_utc(row.get("run_time"))
         valid_time_utc = _parse_datetime_utc(row.get("valid_time"))
         if run_time_utc is None or valid_time_utc is None:
-            continue
-        if run_time_utc.hour != 0:
             continue
         if valid_time_utc < as_of:
             continue
         if valid_time_utc.astimezone(station_tz).date() != target_day:
             continue
 
-        temp_c = _temperature_c(row)
-        if temp_c is None:
+        temp_native = _temperature_native(row, resolved_units)
+        if temp_native is None:
             continue
 
-        current = per_model.get(model)
-        if current is None or run_time_utc > current[0]:
-            per_model[model] = (run_time_utc, temp_c)
-            continue
-        if run_time_utc == current[0] and temp_c > current[1]:
-            per_model[model] = (run_time_utc, temp_c)
+        for spec in model_specs:
+            if api_model != spec.api_model:
+                continue
+            if spec.run_hours_utc and run_time_utc.hour not in spec.run_hours_utc:
+                continue
+
+            current = per_model.get(spec.key)
+            if current is None or run_time_utc > current[0]:
+                per_model[spec.key] = (run_time_utc, temp_native)
+                continue
+            if run_time_utc == current[0] and temp_native > current[1]:
+                per_model[spec.key] = (run_time_utc, temp_native)
 
     model_highs: list[ModelHigh] = []
-    for model in model_list:
-        value = per_model.get(model)
+    for model_key in model_keys:
+        value = per_model.get(model_key)
         if value is None:
             continue
-        run_time_utc, high_c = value
+        run_time_utc, high = value
         model_highs.append(
             ModelHigh(
-                model=model,
+                model=model_key,
                 run_time_utc=_iso_z(run_time_utc),
-                high_c=high_c,
+                high=high,
             )
         )
 
-    missing = tuple(model for model in model_list if model not in per_model)
-    highs = [item.high_c for item in model_highs]
+    missing = tuple(model_key for model_key in model_keys if model_key not in per_model)
+    highs = [item.high for item in model_highs]
     bucket_probs = estimate_bucket_probabilities(highs, sigma_c=sigma_c)
-    bucket_probs = apply_current_high_floor(bucket_probs, current_high_c=current_high_c)
+    bucket_probs = apply_current_high_floor(bucket_probs, current_high=current_high)
     recommended_bucket = bucket_probs[0][0] if bucket_probs else None
     expected_high = sum(highs) / len(highs) if highs else None
-    if expected_high is not None and current_high_c is not None:
-        expected_high = max(expected_high, current_high_c)
+    if expected_high is not None and current_high is not None:
+        expected_high = max(expected_high, current_high)
 
     return EntryBucketRecommendation(
         station_code=station_code,
+        station_units=resolved_units,
         station_timezone=str(station_tz),
         target_local_date=target_day.isoformat(),
         as_of_utc=_iso_z(as_of),
-        current_high_c=current_high_c,
-        recommended_bucket_c=recommended_bucket,
-        expected_high_c=expected_high,
+        current_high=current_high,
+        recommended_bucket=recommended_bucket,
+        expected_high=expected_high,
         model_highs=tuple(model_highs),
         models_missing=missing,
         bucket_probabilities=bucket_probs,
@@ -272,15 +350,15 @@ def estimate_bucket_probabilities(
 def apply_current_high_floor(
     bucket_probabilities: Iterable[tuple[int, float]],
     *,
-    current_high_c: float | None,
+    current_high: float | None,
 ) -> tuple[tuple[int, float], ...]:
     """Remove buckets below current high and renormalize probabilities."""
 
     probs = tuple(bucket_probabilities)
-    if current_high_c is None:
+    if current_high is None:
         return probs
 
-    floor_bucket = math.ceil(current_high_c)
+    floor_bucket = math.ceil(current_high)
     filtered = tuple((bucket, prob) for bucket, prob in probs if bucket >= floor_bucket)
     if not filtered:
         return ((floor_bucket, 1.0),)
@@ -293,13 +371,13 @@ def apply_current_high_floor(
     return tuple(sorted(renormalized, key=lambda item: item[1], reverse=True))
 
 
-def fetch_current_high_c(
+def fetch_current_high_native(
     *,
     api_key: str,
     station_code: str,
     timeout_seconds: float = 20.0,
 ) -> float | None:
-    """Fetch current `wethr_high` using WU logic and return Celsius value."""
+    """Fetch current `wethr_high` using WU logic in station-native units."""
 
     from weather_bot.wethr.high_notifications import fetch_current_station_highs
 
@@ -316,10 +394,103 @@ def fetch_current_high_c(
     if not snapshots:
         return None
 
-    snapshot = snapshots[0]
-    if snapshot.units.lower() == "celsius":
-        return snapshot.value
-    return (snapshot.value - 32.0) * (5.0 / 9.0)
+    return snapshots[0].value
+
+
+def fetch_current_high_c(
+    *,
+    api_key: str,
+    station_code: str,
+    timeout_seconds: float = 20.0,
+) -> float | None:
+    """Fetch current `wethr_high` using WU logic and return Celsius value."""
+
+    native = fetch_current_high_native(
+        api_key=api_key,
+        station_code=station_code,
+        timeout_seconds=timeout_seconds,
+    )
+    if native is None:
+        return None
+
+    units = _station_units(station_code)
+    if units == "celsius":
+        return native
+    return (native - 32.0) * (5.0 / 9.0)
+
+
+def all_station_codes() -> tuple[str, ...]:
+    """Return all configured station codes for broad recommendation runs."""
+
+    return station_codes()
+
+
+def station_is_us(station_code: str) -> bool:
+    """Determine whether a station is treated as US for model scheduling."""
+
+    units = station_units_by_code().get(station_code, "").lower()
+    return units == "fahrenheit"
+
+
+def model_run_schedule_for_station(station_code: str) -> dict[str, set[int]]:
+    """Return the default run-hour schedule for a station type."""
+
+    if station_is_us(station_code):
+        return {model: set(hours) for model, hours in US_MODEL_RUN_SCHEDULE.items()}
+    return {model: set(hours) for model, hours in INTERNATIONAL_MODEL_RUN_SCHEDULE.items()}
+
+
+def _resolve_model_specs(
+    station_code: str,
+    *,
+    models: Iterable[str] | str | None,
+) -> tuple[ModelRunSpec, ...]:
+    schedule = model_run_schedule_for_station(station_code)
+    normalized_models = _normalize_model_input(models)
+    if normalized_models is None:
+        selected = tuple(schedule.keys())
+    else:
+        selected = normalized_models
+
+    specs: list[ModelRunSpec] = []
+    for model in selected:
+        run_hours = schedule.get(model, set())
+        api_model = "HRRR" if model == "HRRR_PREV" else model
+        specs.append(
+            ModelRunSpec(
+                key=model,
+                api_model=api_model,
+                run_hours_utc=frozenset(run_hours),
+            )
+        )
+    return tuple(specs)
+
+
+def _normalize_model_input(models: Iterable[str] | str | None) -> tuple[str, ...] | None:
+    if models is None:
+        return None
+
+    if isinstance(models, str):
+        raw_items = models.split(",")
+    else:
+        raw_items = list(models)
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        model = str(raw).strip().upper()
+        if not model or model in seen:
+            continue
+        if model not in SUPPORTED_FORECAST_MODELS:
+            raise ValueError(
+                f"Unsupported forecast model '{model}'. Supported: {sorted(SUPPORTED_FORECAST_MODELS)}"
+            )
+        normalized.append(model)
+        seen.add(model)
+
+    if not normalized:
+        return None
+    return tuple(normalized)
 
 
 def _coerce_forecast_rows(payload: Any) -> list[dict[str, Any]]:
@@ -355,13 +526,26 @@ def _utc_window_for_local_day(target_day: date, station_tz: ZoneInfo) -> tuple[s
 
 def _station_timezone(station_code: str) -> ZoneInfo:
     tz_map = station_timezones_by_code()
-    timezone_name = tz_map.get(station_code)
+    timezone_name = tz_map.get(station_code) or EXTRA_STATION_TIMEZONES.get(station_code)
     if not timezone_name:
         raise ValueError(f"Missing timezone mapping for station {station_code}")
     return ZoneInfo(timezone_name)
 
 
-def _temperature_c(row: Mapping[str, Any]) -> float | None:
+def _station_units(station_code: str) -> str:
+    return station_units_by_code().get(station_code, "celsius").lower()
+
+
+def _temperature_native(row: Mapping[str, Any], units: str) -> float | None:
+    if units == "fahrenheit":
+        temp_f = _to_float(row.get("temperature_f"))
+        if temp_f is not None:
+            return temp_f
+        temp_c = _to_float(row.get("temperature_c"))
+        if temp_c is None:
+            return None
+        return (temp_c * (9.0 / 5.0)) + 32.0
+
     temp_c = _to_float(row.get("temperature_c"))
     if temp_c is not None:
         return temp_c

@@ -47,14 +47,21 @@ Reference station metadata is in `docs/polymarket_station_reference.yaml`.
 
 ## Forecast Entry Buckets
 
-Compute first-entry bucket candidates from Wethr forecasts for London (`EGLC`), Paris (`LFPG`), and Munich (`EDDM`):
+Compute first-entry bucket candidates from Wethr forecasts (all configured stations by default):
 
 ```bash
 set -a && source .env && set +a
-.venv/bin/python scripts/wethr_entry_bucket.py --stations EGLC,LFPG,EDDM
+.venv/bin/python scripts/wethr_entry_bucket.py
 ```
 
-The recommendation applies a WU current-high floor (buckets below current `wethr_high` are removed).
+The recommendation applies a WU current-high floor (buckets below current `wethr_high` are removed)
+and uses station-native units (`fahrenheit` for US stations, `celsius` for international stations).
+
+You can provide an explicit model list:
+
+```bash
+.venv/bin/python scripts/wethr_entry_bucket.py --stations EGLC,LFPG,EDDM --models GEFS,ECMWF-IFS,ICON
+```
 
 ## Notes
 

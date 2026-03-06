@@ -20,12 +20,16 @@ class StationReference:
 
 
 POLYMARKET_STATIONS: Final[tuple[StationReference, ...]] = (
-    StationReference("Atlanta", "KATL", "GA", "USA", "fahrenheit"),
-    StationReference("Chicago (O'Hare)", "KORD", "IL", "USA", "fahrenheit"),
-    StationReference("Dallas Love Field", "KDAL", "TX", "USA", "fahrenheit"),
-    StationReference("LaGuardia", "KLGA", "NY", "USA", "fahrenheit"),
-    StationReference("Miami", "KMIA", "FL", "USA", "fahrenheit"),
-    StationReference("Seattle", "KSEA", "WA", "USA", "fahrenheit"),
+    StationReference("Atlanta", "KATL", "GA", "USA", "fahrenheit", timezone="America/New_York"),
+    StationReference(
+        "Chicago (O'Hare)", "KORD", "IL", "USA", "fahrenheit", timezone="America/Chicago"
+    ),
+    StationReference(
+        "Dallas Love Field", "KDAL", "TX", "USA", "fahrenheit", timezone="America/Chicago"
+    ),
+    StationReference("LaGuardia", "KLGA", "NY", "USA", "fahrenheit", timezone="America/New_York"),
+    StationReference("Miami", "KMIA", "FL", "USA", "fahrenheit", timezone="America/New_York"),
+    StationReference("Seattle", "KSEA", "WA", "USA", "fahrenheit", timezone="America/Los_Angeles"),
     StationReference(
         "London",
         "EGLC",

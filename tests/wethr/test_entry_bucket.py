@@ -4,11 +4,13 @@ import json
 from datetime import UTC, datetime
 
 from weather_bot.wethr.entry_bucket import (
+    US_MODEL_RUN_SCHEDULE,
     apply_current_high_floor,
     build_entry_bucket_recommendation_from_rows,
     estimate_bucket_probabilities,
     fetch_current_high_c,
     fetch_forecasts,
+    model_run_schedule_for_station,
 )
 from weather_bot.wethr.high_notifications import CurrentStationHigh
 
@@ -73,7 +75,8 @@ def test_build_entry_bucket_recommendation_filters_to_00z_and_remaining_hours() 
         as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
     )
 
-    assert recommendation.recommended_bucket_c == 10
+    assert recommendation.station_units == "celsius"
+    assert recommendation.recommended_bucket == 10
     assert len(recommendation.model_highs) == 4
     assert {item.model for item in recommendation.model_highs} == {
         "GEFS",
@@ -149,17 +152,17 @@ def test_current_high_floor_removes_buckets_below_high() -> None:
         ],
         target_local_date="2026-03-06",
         as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
-        current_high_c=10.6,
+        current_high=10.6,
     )
 
-    assert recommendation.current_high_c == 10.6
-    assert recommendation.recommended_bucket_c is not None
-    assert recommendation.recommended_bucket_c >= 11
+    assert recommendation.current_high == 10.6
+    assert recommendation.recommended_bucket is not None
+    assert recommendation.recommended_bucket >= 11
     assert all(bucket >= 11 for bucket, _ in recommendation.bucket_probabilities)
 
 
 def test_apply_current_high_floor_falls_back_to_floor_bucket_when_empty() -> None:
-    probs = apply_current_high_floor(((9, 0.6), (10, 0.4)), current_high_c=11.2)
+    probs = apply_current_high_floor(((9, 0.6), (10, 0.4)), current_high=11.2)
 
     assert probs == ((12, 1.0),)
 
@@ -186,3 +189,128 @@ def test_fetch_current_high_c_converts_fahrenheit_snapshot(monkeypatch) -> None:
 
     assert current_high_c is not None
     assert abs(current_high_c - 20.0) < 1e-6
+
+
+def test_us_station_uses_us_model_schedule_and_run_hours() -> None:
+    schedule = model_run_schedule_for_station("KATL")
+    assert schedule == {model: set(hours) for model, hours in US_MODEL_RUN_SCHEDULE.items()}
+
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="KATL",
+        forecast_rows=[
+            {
+                "model": "HRRR",
+                "run_time": "2026-03-06T12:00:00Z",
+                "valid_time": "2026-03-06T19:00:00Z",
+                "temperature_f": 75.0,
+            },
+            {
+                "model": "HRRR",
+                "run_time": "2026-03-06T13:00:00Z",
+                "valid_time": "2026-03-06T20:00:00Z",
+                "temperature_f": 76.0,
+            },
+        ],
+        target_local_date="2026-03-06",
+        as_of_utc=datetime(2026, 3, 6, 11, 0, tzinfo=UTC),
+    )
+
+    assert {item.model for item in recommendation.model_highs} == {"HRRR", "HRRR_PREV"}
+    assert recommendation.station_units == "fahrenheit"
+    highs_by_model = {item.model: item.high for item in recommendation.model_highs}
+    assert highs_by_model["HRRR"] > highs_by_model["HRRR_PREV"]
+
+
+def test_us_recommendation_applies_floor_in_fahrenheit_units() -> None:
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="KATL",
+        forecast_rows=[
+            {
+                "model": "GEFS",
+                "run_time": "2026-03-06T06:00:00Z",
+                "valid_time": "2026-03-06T18:00:00Z",
+                "temperature_f": 74.8,
+            },
+            {
+                "model": "ECMWF-IFS",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T18:00:00Z",
+                "temperature_f": 75.1,
+            },
+        ],
+        target_local_date="2026-03-06",
+        as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
+        current_high=75.4,
+    )
+
+    assert recommendation.station_units == "fahrenheit"
+    assert recommendation.recommended_bucket is not None
+    assert recommendation.recommended_bucket >= 76
+    assert all(bucket >= 76 for bucket, _ in recommendation.bucket_probabilities)
+
+
+def test_explicit_models_string_filters_forecast_selection() -> None:
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="EGLC",
+        forecast_rows=[
+            {
+                "model": "GEFS",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T12:00:00Z",
+                "temperature_c": 10.0,
+            },
+            {
+                "model": "ICON",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T12:00:00Z",
+                "temperature_c": 13.0,
+            },
+        ],
+        target_local_date="2026-03-06",
+        as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
+        models="GEFS",
+    )
+
+    assert [item.model for item in recommendation.model_highs] == ["GEFS"]
+    assert recommendation.models_missing == ()
+
+
+def test_explicit_models_reject_unsupported_model() -> None:
+    try:
+        build_entry_bucket_recommendation_from_rows(
+            station_code="EGLC",
+            forecast_rows=[],
+            target_local_date="2026-03-06",
+            as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
+            models="NOT-A-MODEL",
+        )
+    except ValueError as exc:
+        assert "Unsupported forecast model" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for unsupported model")
+
+
+def test_nzwn_timezone_fallback_allows_recommendation_build() -> None:
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="NZWN",
+        forecast_rows=[
+            {
+                "model": "UKMO",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T14:00:00Z",
+                "temperature_c": 18.0,
+            },
+            {
+                "model": "GEM-GDPS",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T15:00:00Z",
+                "temperature_c": 19.0,
+            },
+        ],
+        target_local_date="2026-03-07",
+        as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
+        models="UKMO,GEM-GDPS",
+    )
+
+    assert recommendation.station_timezone == "Pacific/Auckland"
+    assert recommendation.station_units == "celsius"

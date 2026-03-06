@@ -4,31 +4,37 @@ stations:
     region: GA
     country: USA
     units: fahrenheit
+    timezone: America/New_York
   - market_name: Chicago (O'Hare)
     station_code: KORD
     region: IL
     country: USA
     units: fahrenheit
+    timezone: America/Chicago
   - market_name: Dallas Love Field
     station_code: KDAL
     region: TX
     country: USA
     units: fahrenheit
+    timezone: America/Chicago
   - market_name: LaGuardia
     station_code: KLGA
     region: NY
     country: USA
     units: fahrenheit
+    timezone: America/New_York
   - market_name: Miami
     station_code: KMIA
     region: FL
     country: USA
     units: fahrenheit
+    timezone: America/New_York
   - market_name: Seattle
     station_code: KSEA
     region: WA
     country: USA
     units: fahrenheit
+    timezone: America/Los_Angeles
   - market_name: London
     station_code: EGLC
     region: ""
