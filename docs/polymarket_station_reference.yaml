@@ -1,0 +1,106 @@
+stations:
+  - market_name: Atlanta
+    station_code: KATL
+    region: GA
+    country: USA
+    units: fahrenheit
+  - market_name: Chicago (O'Hare)
+    station_code: KORD
+    region: IL
+    country: USA
+    units: fahrenheit
+  - market_name: Dallas Love Field
+    station_code: KDAL
+    region: TX
+    country: USA
+    units: fahrenheit
+  - market_name: LaGuardia
+    station_code: KLGA
+    region: NY
+    country: USA
+    units: fahrenheit
+  - market_name: Miami
+    station_code: KMIA
+    region: FL
+    country: USA
+    units: fahrenheit
+  - market_name: Seattle
+    station_code: KSEA
+    region: WA
+    country: USA
+    units: fahrenheit
+  - market_name: London
+    station_code: EGLC
+    region: ""
+    country: United Kingdom
+    units: celsius
+    location: London City Airport
+    timezone: Europe/London
+  - market_name: Buenos Aires
+    station_code: SAEZ
+    region: ""
+    country: Argentina
+    units: celsius
+    location: Buenos Aires Ezeiza
+    timezone: America/Argentina/Buenos_Aires
+  - market_name: Toronto
+    station_code: CYYZ
+    region: ""
+    country: Canada
+    units: celsius
+    location: Toronto Pearson
+    timezone: America/Toronto
+  - market_name: Seoul
+    station_code: RKSI
+    region: ""
+    country: South Korea
+    units: celsius
+    location: Seoul Incheon
+    timezone: Asia/Seoul
+  - market_name: Sao Paulo
+    station_code: SBGR
+    region: ""
+    country: Brazil
+    units: celsius
+    location: Sao Paulo Guarulhos
+    timezone: America/Sao_Paulo
+  - market_name: Paris
+    station_code: LFPG
+    region: ""
+    country: France
+    units: celsius
+    location: Paris Charles de Gaulle
+    timezone: Europe/Paris
+  - market_name: Ankara
+    station_code: LTAC
+    region: ""
+    country: Turkey
+    units: celsius
+    location: Esenboga International Airport
+    timezone: Europe/Istanbul
+  - market_name: Lucknow
+    station_code: VILK
+    region: ""
+    country: India
+    units: celsius
+    location: Chaudhary Charan Singh International Airport
+    timezone: Asia/Kolkata
+  - market_name: Munich
+    station_code: EDDM
+    region: ""
+    country: Germany
+    units: celsius
+    location: Munich Airport
+    timezone: Europe/Berlin
+
+resolution_examples:
+  - market_name: London City Airport
+    station_code: EGLC
+    units: celsius
+    source: https://www.wunderground.com/history/daily/gb/london/EGLC
+    note: Example resolution text references London City Airport (EGLC).
+
+integration_notes:
+  - Use Wethr push events `new_high` and `observation` for real-time repricing triggers.
+  - Track `wu` highs for Polymarket-style Wunderground alignment.
+  - Gate trading actions on your own risk checks and anomaly handling.

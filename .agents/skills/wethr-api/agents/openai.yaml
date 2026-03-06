@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wethr API"
+  short_description: "Integrate Wethr forecast/obs/push APIs"
+  default_prompt: "Use this skill when implementing or debugging Wethr API integration, including observations, forecasts, and push stream workflows."
