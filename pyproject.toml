@@ -15,6 +15,10 @@ dev = [
   "pytest>=8.0",
   "ruff>=0.6",
 ]
+trading = [
+  "py-clob-client>=0.22.0",
+  "websockets>=14.0,<15.0",
+]
 
 [project.scripts]
 weather-bot = "weather_bot.cli:main"

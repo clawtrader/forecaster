@@ -1,0 +1,4 @@
+interface:
+  display_name: "Polymarket CLI"
+  short_description: "Extract market and token IDs fast"
+  default_prompt: "Use $polymarket-cli to fetch condition IDs and bucket token mappings for a weather market."

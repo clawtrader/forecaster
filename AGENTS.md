@@ -56,6 +56,7 @@ Never commit secrets or production credentials. Keep secrets in local `.env` fil
 Use current, authoritative docs for all external integrations. Do not rely on stale memory when APIs may have changed.
 
 - Polymarket API: always use Context7 MCP to resolve and query the latest docs before implementing or modifying integration code.
+- Polymarket market metadata extraction: use the `$polymarket-cli` skill in `.agents/skills/polymarket-cli` to quickly derive condition IDs and `--bucket-token` mappings via the installed `polymarket` CLI.
 - Python `asyncio`: always use Context7 MCP to fetch the latest `asyncio` docs before changing async/concurrency logic.
 - Python websocket API: always use Context7 MCP to fetch the latest websocket docs (for the relevant Python websocket library/API) before implementing websocket behavior.
 - Wethr API work: always use the `$wethr-api` skill when implementing or debugging any Wethr integration.

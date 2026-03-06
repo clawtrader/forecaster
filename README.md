@@ -63,6 +63,64 @@ You can provide an explicit model list:
 .venv/bin/python scripts/wethr_entry_bucket.py --stations EGLC,LFPG,EDDM --models GEFS,ECMWF-IFS,ICON
 ```
 
+## Pilot Trading Engine (Scaffold)
+
+Run a one-market dry-run loop with forecast initialization, top-of-book evaluation, and
+weather-high event handling:
+
+```bash
+set -a && source .env && set +a
+.venv/bin/python scripts/pilot_engine.py \
+  --market-id pilot-eglc \
+  --station EGLC \
+  --bucket-token 16:token_yes_16 \
+  --bucket-token 17:token_yes_17 \
+  --quote 16:0.41:0.44 \
+  --quote 17:0.33:0.36 \
+  --cycles 1
+```
+
+## Reactive Mode Engine (Polymarket User+Market WS)
+
+Reactive mode is designed for: manual first position, then automatic rotation when
+Wethr `new_high` events arrive. It uses:
+- Polymarket `user` WS channel for account fills/order notifications
+- Polymarket `market` WS channel for book updates
+- Wethr push stream for high updates
+- Polymarket CLOB API (`py-clob-client`) for cancel/sell/buy actions
+
+Required environment variables:
+- `WETHR_API_KEY`
+- `POLYMARKET_PRIVATE_KEY` or `POLY_PRIVATE_KEY` or `CLOB_PRIVATE_KEY`
+- Optional API creds for explicit CLOB/user-channel auth:
+  - `POLY_API_KEY` or `CLOB_API_KEY`
+  - `POLY_API_SECRET` or `CLOB_API_SECRET`
+  - `POLY_API_PASSPHRASE` or `CLOB_API_PASSPHRASE`
+- Optional chain/signature/funder:
+  - `POLY_CHAIN_ID` or `CLOB_CHAIN_ID` (default `137`)
+  - `POLY_SIGNATURE_TYPE` or `CLOB_SIGNATURE_TYPE` (default `0`)
+  - `POLY_FUNDER` or `CLOB_FUNDER`
+- Optional endpoint overrides:
+  - `POLY_CLOB_HOST` or `CLOB_HOST`
+  - `POLY_MARKET_WS_URL` or `CLOB_MARKET_WS_URL`
+  - `POLY_USER_WS_URL` or `CLOB_USER_WS_URL`
+
+Run:
+
+```bash
+set -a && source .env && set +a
+.venv/bin/python scripts/reactive_engine.py \
+  --condition-id 0xYOUR_CONDITION_ID \
+  --station EGLC \
+  --bucket-token 15:token_yes_15 \
+  --bucket-token 16:token_yes_16 \
+  --held-bucket 15 \
+  --held-size 5 \
+  --order-size 5 \
+  --min-edge 0.03 \
+  --models GEFS,ECMWF-IFS,ICON,UKMO
+```
+
 ## Notes
 
 - The project uses a `src/` layout.

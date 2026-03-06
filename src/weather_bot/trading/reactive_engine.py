@@ -1,0 +1,988 @@
+"""Reactive trading engine for one Polymarket weather market."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+from weather_bot.trading.pilot_engine import TopOfBook, WeatherHighEvent
+from weather_bot.wethr import HighUpdate, WethrHighNotificationService, station_units_by_code
+from weather_bot.wethr.entry_bucket import (
+    EntryBucketRecommendation,
+    apply_current_high_floor,
+    recommend_entry_bucket_from_api,
+)
+
+POLYMARKET_CLOB_HOST = "https://clob.polymarket.com"
+POLYMARKET_MARKET_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+POLYMARKET_USER_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
+
+Logger = Callable[[str], None]
+ForecastProvider = Callable[..., EntryBucketRecommendation]
+
+
+def default_forecast_provider(**kwargs: object) -> EntryBucketRecommendation:
+    return recommend_entry_bucket_from_api(**kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class ReactiveEngineConfig:
+    """Configuration for reactive mode."""
+
+    condition_id: str
+    station_code: str
+    wethr_api_key: str
+    bucket_token_ids: Mapping[int, str]
+    held_bucket: int | None = None
+    held_size: float = 0.0
+    order_size: float = 5.0
+    min_edge: float = 0.03
+    target_local_date: str | None = None
+    forecast_models: tuple[str, ...] | None = None
+    logic: str = "wu"
+    forecast_refresh_seconds: float = 900.0
+    market_ws_url: str = POLYMARKET_MARKET_WS_URL
+    user_ws_url: str = POLYMARKET_USER_WS_URL
+
+
+@dataclass(frozen=True, slots=True)
+class UserWsAuth:
+    """Authentication payload for Polymarket user WS channel."""
+
+    api_key: str
+    secret: str
+    passphrase: str
+
+
+@dataclass(frozen=True, slots=True)
+class MarketBookEvent:
+    """Best bid/ask update from market WS."""
+
+    token_id: str
+    best_bid: float | None
+    best_ask: float | None
+    as_of_utc: str
+
+
+@dataclass(frozen=True, slots=True)
+class UserFillEvent:
+    """User fill/position delta update parsed from user WS."""
+
+    token_id: str
+    side: str
+    size: float
+    order_id: str | None = None
+    as_of_utc: str | None = None
+
+
+class ReactiveExecutionGateway(Protocol):
+    """Execution and fallback market-data interface."""
+
+    def websocket_auth(self) -> UserWsAuth:
+        """Return user WS auth credentials."""
+
+    def get_top_of_book(self, token_ids: Sequence[str]) -> Mapping[str, TopOfBook]:
+        """Fetch current top of book by token."""
+
+    def place_limit_buy(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+    ) -> str | None:
+        """Place limit buy order."""
+
+    def place_market_sell(self, *, token_id: str, size: float) -> str | None:
+        """Place immediate sell order."""
+
+    def cancel_market_orders(self, condition_id: str) -> None:
+        """Cancel all open orders for one market."""
+
+
+@dataclass(slots=True)
+class InMemoryReactiveExecutionGateway:
+    """Local dry-run gateway for tests and development."""
+
+    books: dict[str, TopOfBook] = field(default_factory=dict)
+    placed_buys: list[tuple[str, float, float, str]] = field(default_factory=list)
+    placed_sells: list[tuple[str, float]] = field(default_factory=list)
+    canceled_markets: list[str] = field(default_factory=list)
+
+    def websocket_auth(self) -> UserWsAuth:
+        return UserWsAuth(api_key="dry", secret="dry", passphrase="dry")
+
+    def get_top_of_book(self, token_ids: Sequence[str]) -> Mapping[str, TopOfBook]:
+        return {token_id: self.books[token_id] for token_id in token_ids if token_id in self.books}
+
+    def set_book(self, token_id: str, *, bid: float | None, ask: float | None) -> None:
+        self.books[token_id] = TopOfBook(
+            token_id=token_id,
+            best_bid=bid,
+            best_ask=ask,
+            as_of_utc=datetime.now(UTC).isoformat(),
+        )
+
+    def place_limit_buy(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+    ) -> str:
+        self.placed_buys.append((token_id, price, size, client_order_id))
+        return f"dry-buy-{len(self.placed_buys)}"
+
+    def place_market_sell(self, *, token_id: str, size: float) -> str:
+        self.placed_sells.append((token_id, size))
+        return f"dry-sell-{len(self.placed_sells)}"
+
+    def cancel_market_orders(self, condition_id: str) -> None:
+        self.canceled_markets.append(condition_id)
+
+
+class PyClobExecutionGateway:
+    """Polymarket CLOB execution gateway using py-clob-client."""
+
+    def __init__(
+        self,
+        *,
+        private_key: str,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        api_passphrase: str | None = None,
+        chain_id: int = 137,
+        signature_type: int = 0,
+        funder: str | None = None,
+        host: str = POLYMARKET_CLOB_HOST,
+    ) -> None:
+        try:
+            from py_clob_client.client import ClobClient
+            from py_clob_client.clob_types import ApiCreds, MarketOrderArgs, OrderArgs, OrderType
+            from py_clob_client.order_builder.constants import BUY, SELL
+        except ImportError as exc:  # pragma: no cover - dependency guard
+            raise RuntimeError(
+                "py-clob-client is required. Install it with: .venv/bin/pip install py-clob-client"
+            ) from exc
+
+        self._OrderArgs = OrderArgs
+        self._MarketOrderArgs = MarketOrderArgs
+        self._OrderType = OrderType
+        self._BUY = BUY
+        self._SELL = SELL
+
+        kwargs: dict[str, Any] = {
+            "key": private_key,
+            "chain_id": chain_id,
+            "signature_type": signature_type,
+        }
+        if funder:
+            kwargs["funder"] = funder
+        self._client = ClobClient(host, **kwargs)
+        provided = [bool(api_key), bool(api_secret), bool(api_passphrase)]
+        if any(provided) and not all(provided):
+            raise ValueError(
+                "Provide all API credential fields together: api_key, api_secret, api_passphrase."
+            )
+
+        if all(provided):
+            assert api_key is not None and api_secret is not None and api_passphrase is not None
+            try:
+                creds = ApiCreds(
+                    api_key=api_key,
+                    api_secret=api_secret,
+                    api_passphrase=api_passphrase,
+                )
+            except TypeError:
+                creds = ApiCreds(
+                    key=api_key,
+                    secret=api_secret,
+                    passphrase=api_passphrase,
+                )
+            ws_auth = UserWsAuth(api_key=api_key, secret=api_secret, passphrase=api_passphrase)
+        else:
+            creds = self._client.create_or_derive_api_creds()
+            ws_auth = UserWsAuth(
+                api_key=str(getattr(creds, "api_key", getattr(creds, "key", ""))),
+                secret=str(getattr(creds, "api_secret", getattr(creds, "secret", ""))),
+                passphrase=str(getattr(creds, "api_passphrase", getattr(creds, "passphrase", ""))),
+            )
+
+        self._client.set_api_creds(creds)
+        self._ws_auth = ws_auth
+
+    def websocket_auth(self) -> UserWsAuth:
+        return self._ws_auth
+
+    def get_top_of_book(self, token_ids: Sequence[str]) -> Mapping[str, TopOfBook]:
+        books: dict[str, TopOfBook] = {}
+        for token_id in token_ids:
+            raw_book = self._client.get_order_book(_normalize_token_id(token_id))
+            best_bid = _best_price(getattr(raw_book, "bids", None), pick="max")
+            best_ask = _best_price(getattr(raw_book, "asks", None), pick="min")
+            books[token_id] = TopOfBook(
+                token_id=token_id,
+                best_bid=best_bid,
+                best_ask=best_ask,
+                as_of_utc=datetime.now(UTC).isoformat(),
+            )
+        return books
+
+    def place_limit_buy(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+    ) -> str | None:
+        order = self._OrderArgs(
+            token_id=_normalize_token_id(token_id),
+            price=price,
+            size=size,
+            side=self._BUY,
+        )
+        signed = self._client.create_order(order)
+        response = self._client.post_order(signed, self._OrderType.GTC)
+        return _extract_order_id(response) or client_order_id
+
+    def place_market_sell(self, *, token_id: str, size: float) -> str | None:
+        order = self._MarketOrderArgs(
+            token_id=_normalize_token_id(token_id),
+            amount=size,
+            side=self._SELL,
+            order_type=self._OrderType.FOK,
+        )
+        signed = self._client.create_market_order(order)
+        response = self._client.post_order(signed, self._OrderType.FOK)
+        return _extract_order_id(response)
+
+    def cancel_market_orders(self, condition_id: str) -> None:
+        self._client.cancel_market_orders(market=condition_id)
+
+
+class PolymarketMarketChannel:
+    """Market WS consumer for Polymarket token order book updates."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        token_ids: Sequence[str],
+        logger: Logger | None = None,
+    ) -> None:
+        self._url = url
+        self._token_ids = tuple(token_ids)
+        self._log = logger or (lambda message: print(message))
+
+    async def run_forever(
+        self,
+        on_event: Callable[[MarketBookEvent], None],
+        *,
+        stop: asyncio.Event,
+    ) -> None:
+        ws_connect = _resolve_websocket_connect()
+        delay = 1.0
+        while not stop.is_set():
+            try:
+                async with ws_connect(
+                    self._url,
+                    ping_interval=30.0,
+                    ping_timeout=30.0,
+                    close_timeout=10.0,
+                ) as websocket:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "type": "market",
+                                "assets_ids": list(self._token_ids),
+                                "initial_dump": True,
+                            }
+                        )
+                    )
+                    ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
+                    async for raw in websocket:
+                        for event in parse_market_ws_events(raw):
+                            on_event(event)
+                    ping_task.cancel()
+                delay = 1.0
+            except Exception as exc:  # pragma: no cover - network path
+                self._log(f"market_ws_disconnected error={type(exc).__name__} message={exc}")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+
+class PolymarketUserChannel:
+    """User WS consumer for fills/order lifecycle updates."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        condition_id: str,
+        auth: UserWsAuth,
+        logger: Logger | None = None,
+    ) -> None:
+        self._url = url
+        self._condition_id = condition_id
+        self._auth = auth
+        self._log = logger or (lambda message: print(message))
+
+    async def run_forever(
+        self,
+        on_fill: Callable[[UserFillEvent], None],
+        *,
+        stop: asyncio.Event,
+    ) -> None:
+        ws_connect = _resolve_websocket_connect()
+        delay = 1.0
+        while not stop.is_set():
+            try:
+                async with ws_connect(
+                    self._url,
+                    ping_interval=30.0,
+                    ping_timeout=30.0,
+                    close_timeout=10.0,
+                ) as websocket:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "auth": {
+                                    "apiKey": self._auth.api_key,
+                                    "secret": self._auth.secret,
+                                    "passphrase": self._auth.passphrase,
+                                },
+                                "type": "user",
+                                "markets": [self._condition_id],
+                                "initial_dump": True,
+                            }
+                        )
+                    )
+                    ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
+                    async for raw in websocket:
+                        for fill in parse_user_fill_events(raw):
+                            on_fill(fill)
+                    ping_task.cancel()
+                delay = 1.0
+            except Exception as exc:  # pragma: no cover - network path
+                self._log(f"user_ws_disconnected error={type(exc).__name__} message={exc}")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+
+class ReactiveModeEngine:
+    """Event-driven rotation engine for manual-entry weather trading."""
+
+    def __init__(
+        self,
+        config: ReactiveEngineConfig,
+        *,
+        execution_gateway: ReactiveExecutionGateway,
+        forecast_provider: ForecastProvider = default_forecast_provider,
+        logger: Logger | None = None,
+    ) -> None:
+        self.config = config
+        self._execution = execution_gateway
+        self._forecast_provider = forecast_provider
+        self._log = logger or (lambda message: print(message))
+
+        self._bucket_token_ids = {
+            int(bucket): _normalize_token_id(token)
+            for bucket, token in config.bucket_token_ids.items()
+        }
+        self._token_bucket_ids = {token: bucket for bucket, token in self._bucket_token_ids.items()}
+        self._quotes: dict[str, TopOfBook] = {}
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+        self._bucket_probabilities: tuple[tuple[int, float], ...] = ()
+        self._station_units: str = "celsius"
+        self._current_high: float | None = None
+        self._last_forecast_refresh: float = 0.0
+
+        self._held_bucket = config.held_bucket
+        self._held_size = config.held_size
+
+    @property
+    def held_bucket(self) -> int | None:
+        return self._held_bucket
+
+    @property
+    def held_size(self) -> float:
+        return self._held_size
+
+    @property
+    def current_high(self) -> float | None:
+        return self._current_high
+
+    async def initialize(self) -> None:
+        recommendation = self._forecast_provider(
+            api_key=self.config.wethr_api_key,
+            station_code=self.config.station_code,
+            target_local_date=self.config.target_local_date,
+            models=self.config.forecast_models,
+        )
+        self._station_units = recommendation.station_units
+        self._current_high = recommendation.current_high
+        self._bucket_probabilities = tuple(recommendation.bucket_probabilities)
+        self._last_forecast_refresh = time.monotonic()
+        self._log(
+            "reactive_init "
+            f"station={self.config.station_code} held_bucket={self._held_bucket} "
+            f"held_size={self._held_size:.4f} current_high={self._current_high}"
+        )
+
+    async def run_forever(self) -> None:
+        await self.initialize()
+        self._loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+
+        weather_thread = self._start_wethr_listener_thread()
+        auth = self._execution.websocket_auth()
+        market_channel = PolymarketMarketChannel(
+            url=self.config.market_ws_url,
+            token_ids=tuple(self._bucket_token_ids.values()),
+            logger=self._log,
+        )
+        user_channel = PolymarketUserChannel(
+            url=self.config.user_ws_url,
+            condition_id=self.config.condition_id,
+            auth=auth,
+            logger=self._log,
+        )
+
+        market_task = asyncio.create_task(
+            market_channel.run_forever(self._on_market_event, stop=stop)
+        )
+        user_task = asyncio.create_task(user_channel.run_forever(self._on_user_fill, stop=stop))
+        try:
+            while True:
+                event = await self._queue.get()
+                await self._handle_event(event)
+                if self._forecast_due():
+                    await self._refresh_forecast()
+        finally:  # pragma: no cover - shutdown path
+            stop.set()
+            market_task.cancel()
+            user_task.cancel()
+            if weather_thread.is_alive():
+                self._log("wethr_listener_shutdown=deferred")
+
+    async def _refresh_forecast(self) -> None:
+        recommendation = self._forecast_provider(
+            api_key=self.config.wethr_api_key,
+            station_code=self.config.station_code,
+            target_local_date=self.config.target_local_date,
+            models=self.config.forecast_models,
+        )
+        self._bucket_probabilities = tuple(recommendation.bucket_probabilities)
+        self._current_high = recommendation.current_high or self._current_high
+        self._last_forecast_refresh = time.monotonic()
+        self._log(
+            "reactive_forecast_refresh "
+            f"bucket={recommendation.recommended_bucket} current_high={self._current_high}"
+        )
+
+    def _start_wethr_listener_thread(self) -> threading.Thread:
+        service = WethrHighNotificationService(
+            api_key=self.config.wethr_api_key,
+            stations=(self.config.station_code,),
+            logics=(self.config.logic,),
+            station_units=station_units_by_code(),
+        )
+
+        def _callback(update: HighUpdate) -> None:
+            event = WeatherHighEvent(
+                station_code=update.station_code,
+                value=update.value,
+                units=update.units,
+                source=update.source_event,
+                event_id=update.source_event_id,
+                observed_at_utc=update.observation_time_utc,
+            )
+            self.submit_weather_high(event)
+
+        thread = threading.Thread(
+            target=lambda: service.run(_callback, emit_startup_highs=True),
+            daemon=True,
+            name="wethr-high-listener",
+        )
+        thread.start()
+        return thread
+
+    def submit_weather_high(self, event: WeatherHighEvent) -> None:
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, event)
+
+    def _on_market_event(self, event: MarketBookEvent) -> None:
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, event)
+
+    def _on_user_fill(self, event: UserFillEvent) -> None:
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, event)
+
+    async def _handle_event(self, event: Any) -> None:
+        if isinstance(event, MarketBookEvent):
+            self._quotes[event.token_id] = TopOfBook(
+                token_id=event.token_id,
+                best_bid=event.best_bid,
+                best_ask=event.best_ask,
+                as_of_utc=event.as_of_utc,
+            )
+            return
+
+        if isinstance(event, UserFillEvent):
+            self._apply_user_fill(event)
+            return
+
+        if isinstance(event, WeatherHighEvent):
+            await self._handle_weather_high(event)
+
+    def _apply_user_fill(self, fill: UserFillEvent) -> None:
+        bucket = self._token_bucket_ids.get(fill.token_id)
+        if bucket is None:
+            return
+
+        size = max(fill.size, 0.0)
+        side = fill.side.strip().upper()
+        if side == "BUY":
+            if self._held_bucket == bucket:
+                self._held_size += size
+            else:
+                self._held_bucket = bucket
+                self._held_size = size
+        elif side == "SELL" and self._held_bucket == bucket:
+            self._held_size = max(self._held_size - size, 0.0)
+            if self._held_size == 0.0:
+                self._held_bucket = None
+
+        self._log(
+            "user_fill "
+            f"bucket={bucket} side={side} size={size:.4f} held_bucket={self._held_bucket} "
+            f"held_size={self._held_size:.4f}"
+        )
+
+    async def _handle_weather_high(self, event: WeatherHighEvent) -> None:
+        if event.station_code != self.config.station_code:
+            return
+        value_native = _convert_units(
+            event.value, from_units=event.units, to_units=self._station_units
+        )
+        self._current_high = max(self._current_high or value_native, value_native)
+        bucket_step = _bucket_step(tuple(self._bucket_token_ids.keys()))
+        floor_bucket = _floor_bucket(self._current_high, bucket_step=bucket_step)
+        self._bucket_probabilities = apply_current_high_floor(
+            self._bucket_probabilities,
+            current_high=float(floor_bucket) if floor_bucket is not None else None,
+        )
+        self._log(
+            "weather_high "
+            f"station={event.station_code} high={value_native:.3f} units={self._station_units} "
+            f"source={event.source}"
+        )
+        await self._rebalance(reason="new_high")
+
+    async def _rebalance(self, *, reason: str) -> None:
+        bucket_step = _bucket_step(tuple(self._bucket_token_ids.keys()))
+        floor_bucket = _floor_bucket(self._current_high, bucket_step=bucket_step)
+
+        if self._held_bucket is not None:
+            if not _bucket_invalidated(
+                bucket=self._held_bucket,
+                current_high=self._current_high,
+                bucket_step=bucket_step,
+            ):
+                self._log(
+                    "rebalance_hold "
+                    f"bucket={self._held_bucket} reason=held_still_valid "
+                    f"current_high={self._current_high}"
+                )
+                return
+
+        target_bucket = self._select_target_bucket(floor_bucket=floor_bucket)
+        if target_bucket is None:
+            self._log("rebalance_skip reason=no_target_bucket")
+            return
+
+        if self._held_bucket is not None:
+            self._execution.cancel_market_orders(self.config.condition_id)
+            if not await self._exit_current_position():
+                self._log("rebalance_skip reason=exit_failed")
+                return
+
+        if self._held_bucket == target_bucket:
+            self._log(f"rebalance_hold bucket={target_bucket} reason={reason}")
+            return
+
+        probability = _probability_for_bucket(self._bucket_probabilities, target_bucket)
+        token_id = self._bucket_token_ids.get(target_bucket)
+        if not token_id:
+            self._log(f"rebalance_skip reason=missing_token bucket={target_bucket}")
+            return
+
+        top = self._quotes.get(token_id) or self._execution.get_top_of_book((token_id,)).get(
+            token_id
+        )
+        if not top or top.best_ask is None:
+            self._log(f"rebalance_skip reason=missing_ask bucket={target_bucket} token={token_id}")
+            return
+
+        edge = probability - top.best_ask
+        if edge < self.config.min_edge:
+            self._log(
+                "rebalance_skip "
+                f"reason=edge_below_threshold bucket={target_bucket} edge={edge:.4f} "
+                f"threshold={self.config.min_edge:.4f}"
+            )
+            return
+
+        try:
+            order_id = self._execution.place_limit_buy(
+                token_id=token_id,
+                price=_clamp_price(top.best_ask),
+                size=self.config.order_size,
+                client_order_id=_new_client_order_id(self.config.condition_id, target_bucket),
+            )
+        except Exception as exc:
+            self._log(
+                "rebalance_buy_error "
+                f"bucket={target_bucket} token={token_id} error={type(exc).__name__} message={exc}"
+            )
+            return
+        self._held_bucket = target_bucket
+        self._held_size = self.config.order_size
+        self._log(
+            "rebalance_buy "
+            f"order_id={order_id} bucket={target_bucket} token={token_id} "
+            f"ask={top.best_ask:.3f} edge={edge:.4f} reason={reason}"
+        )
+
+    async def _exit_current_position(self) -> bool:
+        if self._held_bucket is None or self._held_size <= 0:
+            return True
+
+        token_id = self._bucket_token_ids.get(self._held_bucket)
+        if not token_id:
+            return False
+
+        try:
+            order_id = self._execution.place_market_sell(token_id=token_id, size=self._held_size)
+        except Exception as exc:
+            self._log(
+                "rebalance_sell_error "
+                f"bucket={self._held_bucket} token={token_id} size={self._held_size:.4f} "
+                f"error={type(exc).__name__} message={exc}"
+            )
+            return False
+        self._log(
+            "rebalance_sell "
+            f"order_id={order_id} bucket={self._held_bucket} token={token_id} "
+            f"size={self._held_size:.4f}"
+        )
+        self._held_bucket = None
+        self._held_size = 0.0
+        return True
+
+    def _select_target_bucket(self, *, floor_bucket: int | None) -> int | None:
+        if not self._bucket_probabilities:
+            return floor_bucket
+        for bucket, _prob in self._bucket_probabilities:
+            if floor_bucket is None or bucket >= floor_bucket:
+                return bucket
+        return floor_bucket
+
+    def _forecast_due(self) -> bool:
+        if self.config.forecast_refresh_seconds <= 0:
+            return False
+        return (
+            time.monotonic() - self._last_forecast_refresh
+        ) >= self.config.forecast_refresh_seconds
+
+
+async def _ping_loop(websocket: Any, *, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        await asyncio.sleep(10.0)
+        await websocket.send("PING")
+
+
+def parse_market_ws_events(raw: str) -> list[MarketBookEvent]:
+    payload = _safe_json(raw)
+    objects = _message_objects(payload)
+    events: list[MarketBookEvent] = []
+    for item in objects:
+        events.extend(_parse_market_message_object(item))
+    return events
+
+
+def parse_user_fill_events(raw: str) -> list[UserFillEvent]:
+    payload = _safe_json(raw)
+    objects = _message_objects(payload)
+    fills: list[UserFillEvent] = []
+    for item in objects:
+        token_id = _first_str(item, "asset_id", "assetId", "token_id", "tokenID")
+        if not token_id:
+            continue
+        token_id = _normalize_token_id(token_id)
+
+        side = _first_str(item, "side", "taker_side", default="")
+        size = _first_float(item, "filled_size", "match_size", "size")
+        if not side or size is None or size <= 0:
+            continue
+
+        fills.append(
+            UserFillEvent(
+                token_id=token_id,
+                side=side,
+                size=size,
+                order_id=_first_str(item, "order_id", "id"),
+                as_of_utc=_first_str(item, "timestamp"),
+            )
+        )
+    return fills
+
+
+def _resolve_websocket_connect() -> Any:
+    try:
+        from websockets.asyncio.client import connect
+    except ImportError:  # pragma: no cover - fallback path
+        from websockets import connect
+    return connect
+
+
+def _safe_json(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+def _message_objects(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            return [obj for obj in payload["data"] if isinstance(obj, dict)]
+        if isinstance(payload.get("data"), dict):
+            return [payload["data"]]
+        return [payload]
+    if isinstance(payload, list):
+        return [obj for obj in payload if isinstance(obj, dict)]
+    return []
+
+
+def _extract_side_price(payload: Mapping[str, Any], key: str, *, pick: str) -> float | None:
+    side = payload.get(key)
+    if not isinstance(side, list):
+        return None
+    prices = []
+    for level in side:
+        if isinstance(level, Mapping):
+            price = _first_float(level, "price")
+        elif isinstance(level, (list, tuple)) and level:
+            price = _to_float(level[0])
+        else:
+            price = _to_float(level)
+        if price is not None:
+            prices.append(price)
+    if not prices:
+        return None
+    return max(prices) if pick == "max" else min(prices)
+
+
+def _parse_market_message_object(payload: Mapping[str, Any]) -> list[MarketBookEvent]:
+    event_type = _first_str(payload, "event_type", "type", default="").lower()
+    timestamp = _parse_market_timestamp(payload)
+
+    if event_type == "price_change":
+        changes = payload.get("price_changes")
+        if not isinstance(changes, list):
+            return []
+
+        events: list[MarketBookEvent] = []
+        for change in changes:
+            if not isinstance(change, Mapping):
+                continue
+            event = _build_market_event(change, timestamp=timestamp)
+            if event:
+                events.append(event)
+        return events
+
+    event = _build_market_event(payload, timestamp=timestamp)
+    return [event] if event else []
+
+
+def _build_market_event(payload: Mapping[str, Any], *, timestamp: str) -> MarketBookEvent | None:
+    token_id = _first_str(payload, "asset_id", "assetId", "token_id", "tokenID")
+    if not token_id:
+        return None
+    token_id = _normalize_token_id(token_id)
+
+    best_bid = _extract_side_price(payload, "bids", pick="max")
+    if best_bid is None:
+        best_bid = _extract_side_price(payload, "buys", pick="max")
+    if best_bid is None:
+        best_bid = _to_float(payload.get("best_bid")) or _to_float(payload.get("bestBid"))
+
+    best_ask = _extract_side_price(payload, "asks", pick="min")
+    if best_ask is None:
+        best_ask = _extract_side_price(payload, "sells", pick="min")
+    if best_ask is None:
+        best_ask = _to_float(payload.get("best_ask")) or _to_float(payload.get("bestAsk"))
+
+    trade_side = _first_str(payload, "side", default="").upper()
+    trade_price = _first_float(payload, "price")
+    if trade_price is not None:
+        if trade_side == "BUY" and best_bid is None:
+            best_bid = trade_price
+        if trade_side == "SELL" and best_ask is None:
+            best_ask = trade_price
+
+    if best_bid is None and best_ask is None:
+        return None
+
+    return MarketBookEvent(
+        token_id=token_id,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        as_of_utc=timestamp,
+    )
+
+
+def _parse_market_timestamp(payload: Mapping[str, Any]) -> str:
+    raw_timestamp = _first_str(payload, "timestamp", "matchtime", "last_update")
+    if raw_timestamp:
+        numeric = _to_float(raw_timestamp)
+        if numeric is not None:
+            if numeric > 1_000_000_000_000:
+                return datetime.fromtimestamp(numeric / 1000.0, tz=UTC).isoformat()
+            if numeric > 1_000_000_000:
+                return datetime.fromtimestamp(numeric, tz=UTC).isoformat()
+        return raw_timestamp
+    return datetime.now(UTC).isoformat()
+
+
+def _best_price(levels: Any, *, pick: str) -> float | None:
+    if levels is None:
+        return None
+    if not isinstance(levels, list):
+        levels = [levels]
+    prices = []
+    for level in levels:
+        if isinstance(level, Mapping):
+            price = _first_float(level, "price")
+        else:
+            price = _to_float(getattr(level, "price", None))
+        if price is not None:
+            prices.append(price)
+    if not prices:
+        return None
+    return max(prices) if pick == "max" else min(prices)
+
+
+def _extract_order_id(payload: Any) -> str | None:
+    if isinstance(payload, Mapping):
+        for key in ("orderID", "order_id", "id"):
+            value = payload.get(key)
+            if value:
+                return str(value)
+    return None
+
+
+def _normalize_token_id(token_id: str) -> str:
+    value = token_id.strip()
+    if value.lower().startswith("0x"):
+        try:
+            return str(int(value, 16))
+        except ValueError:
+            return value
+    return value
+
+
+def _first_str(payload: Mapping[str, Any], *keys: str, default: str | None = None) -> str | None:
+    for key in keys:
+        value = payload.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return default
+
+
+def _first_float(payload: Mapping[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = _to_float(payload.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _to_float(value: Any) -> float | None:
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _floor_bucket(current_high: float | None, *, bucket_step: int = 1) -> int | None:
+    if current_high is None:
+        return None
+    step = max(bucket_step, 1)
+    return math.ceil(current_high) - (step - 1)
+
+
+def _bucket_step(bucket_ids: Sequence[int]) -> int:
+    ordered = sorted(set(int(value) for value in bucket_ids))
+    if len(ordered) < 2:
+        return 1
+    deltas = [ordered[idx + 1] - ordered[idx] for idx in range(len(ordered) - 1)]
+    positive = [delta for delta in deltas if delta > 0]
+    if not positive:
+        return 1
+    return min(positive)
+
+
+def _bucket_invalidated(*, bucket: int, current_high: float | None, bucket_step: int) -> bool:
+    if current_high is None:
+        return False
+    step = max(bucket_step, 1)
+    bucket_upper_bound = bucket + (step - 1)
+    return current_high > bucket_upper_bound
+
+
+def _probability_for_bucket(probabilities: Sequence[tuple[int, float]], bucket: int) -> float:
+    for candidate_bucket, probability in probabilities:
+        if candidate_bucket == bucket:
+            return probability
+    return 0.0
+
+
+def _convert_units(value: float, *, from_units: str, to_units: str) -> float:
+    src = from_units.strip().lower()
+    dst = to_units.strip().lower()
+    if src == dst:
+        return value
+    if src == "fahrenheit" and dst == "celsius":
+        return (value - 32.0) * (5.0 / 9.0)
+    if src == "celsius" and dst == "fahrenheit":
+        return (value * (9.0 / 5.0)) + 32.0
+    raise ValueError(f"Unsupported unit conversion {from_units} -> {to_units}")
+
+
+def _clamp_price(price: float) -> float:
+    return round(min(max(price, 0.001), 0.999), 3)
+
+
+def _new_client_order_id(condition_id: str, bucket: int) -> str:
+    suffix = uuid.uuid4().hex[:10]
+    return f"reactive-{condition_id}-{bucket}-{suffix}"
