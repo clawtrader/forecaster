@@ -42,6 +42,21 @@ def parse_args() -> argparse.Namespace:
         choices=("wu", "nws"),
         help="Wethr logic for high tracking.",
     )
+    parser.add_argument(
+        "--log-market-events",
+        action="store_true",
+        help="Log parsed market WS events (bid/ask updates).",
+    )
+    parser.add_argument(
+        "--log-user-events",
+        action="store_true",
+        help="Log parsed user WS fill events.",
+    )
+    parser.add_argument(
+        "--log-push-events",
+        action="store_true",
+        help="Log Wethr push events (including observation/new_high heartbeat visibility).",
+    )
     return parser.parse_args()
 
 
@@ -142,6 +157,9 @@ async def run() -> None:
         forecast_refresh_seconds=args.forecast_refresh_seconds,
         market_ws_url=market_ws_url or "wss://ws-subscriptions-clob.polymarket.com/ws/market",
         user_ws_url=user_ws_url or "wss://ws-subscriptions-clob.polymarket.com/ws/user",
+        log_market_events=args.log_market_events,
+        log_user_events=args.log_user_events,
+        log_push_events=args.log_push_events,
     )
     engine = ReactiveModeEngine(config, execution_gateway=gateway)
     await engine.run_forever()

@@ -50,6 +50,9 @@ class ReactiveEngineConfig:
     forecast_refresh_seconds: float = 900.0
     market_ws_url: str = POLYMARKET_MARKET_WS_URL
     user_ws_url: str = POLYMARKET_USER_WS_URL
+    log_market_events: bool = False
+    log_user_events: bool = False
+    log_push_events: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,10 +281,13 @@ class PolymarketMarketChannel:
         *,
         url: str,
         token_ids: Sequence[str],
+        log_events: bool = False,
         logger: Logger | None = None,
     ) -> None:
         self._url = url
         self._token_ids = tuple(token_ids)
+        self._token_id_set = set(self._token_ids)
+        self._log_events = log_events
         self._log = logger or (lambda message: print(message))
 
     async def run_forever(
@@ -294,24 +300,43 @@ class PolymarketMarketChannel:
         delay = 1.0
         while not stop.is_set():
             try:
+                self._log(
+                    f"market_ws_connecting url={self._url} token_count={len(self._token_ids)}"
+                )
                 async with ws_connect(
                     self._url,
                     ping_interval=30.0,
                     ping_timeout=30.0,
                     close_timeout=10.0,
                 ) as websocket:
+                    subscribe_payload = {
+                        "type": "market",
+                        "assets_ids": list(self._token_ids),
+                        "initial_dump": True,
+                    }
                     await websocket.send(
                         json.dumps(
-                            {
-                                "type": "market",
-                                "assets_ids": list(self._token_ids),
-                                "initial_dump": True,
-                            }
+                            subscribe_payload
                         )
+                    )
+                    self._log(
+                        f"market_ws_connected subscribed_assets={len(subscribe_payload['assets_ids'])}"
                     )
                     ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
                     async for raw in websocket:
-                        for event in parse_market_ws_events(raw):
+                        parsed = parse_market_ws_events(raw)
+                        events = [event for event in parsed if event.token_id in self._token_id_set]
+                        dropped_count = len(parsed) - len(events)
+                        if self._log_events and dropped_count > 0:
+                            self._log(f"market_ws_event_dropped count={dropped_count}")
+                        if self._log_events and events:
+                            for event in events:
+                                self._log(
+                                    "market_ws_event "
+                                    f"token={event.token_id} bid={event.best_bid} ask={event.best_ask} "
+                                    f"as_of={event.as_of_utc}"
+                                )
+                        for event in events:
                             on_event(event)
                     ping_task.cancel()
                 delay = 1.0
@@ -330,11 +355,13 @@ class PolymarketUserChannel:
         url: str,
         condition_id: str,
         auth: UserWsAuth,
+        log_events: bool = False,
         logger: Logger | None = None,
     ) -> None:
         self._url = url
         self._condition_id = condition_id
         self._auth = auth
+        self._log_events = log_events
         self._log = logger or (lambda message: print(message))
 
     async def run_forever(
@@ -347,29 +374,44 @@ class PolymarketUserChannel:
         delay = 1.0
         while not stop.is_set():
             try:
+                self._log(
+                    f"user_ws_connecting url={self._url} condition_id={self._condition_id}"
+                )
                 async with ws_connect(
                     self._url,
                     ping_interval=30.0,
                     ping_timeout=30.0,
                     close_timeout=10.0,
                 ) as websocket:
+                    subscribe_payload = {
+                        "auth": {
+                            "apiKey": self._auth.api_key,
+                            "secret": self._auth.secret,
+                            "passphrase": self._auth.passphrase,
+                        },
+                        "type": "user",
+                        "markets": [self._condition_id],
+                        "initial_dump": True,
+                    }
                     await websocket.send(
                         json.dumps(
-                            {
-                                "auth": {
-                                    "apiKey": self._auth.api_key,
-                                    "secret": self._auth.secret,
-                                    "passphrase": self._auth.passphrase,
-                                },
-                                "type": "user",
-                                "markets": [self._condition_id],
-                                "initial_dump": True,
-                            }
+                            subscribe_payload
                         )
+                    )
+                    self._log(
+                        f"user_ws_connected subscribed_markets={len(subscribe_payload['markets'])}"
                     )
                     ping_task = asyncio.create_task(_ping_loop(websocket, stop=stop))
                     async for raw in websocket:
-                        for fill in parse_user_fill_events(raw):
+                        fills = parse_user_fill_events(raw)
+                        if self._log_events and fills:
+                            for fill in fills:
+                                self._log(
+                                    "user_ws_fill_event "
+                                    f"token={fill.token_id} side={fill.side} size={fill.size:.4f} "
+                                    f"order_id={fill.order_id}"
+                                )
+                        for fill in fills:
                             on_fill(fill)
                     ping_task.cancel()
                 delay = 1.0
@@ -451,12 +493,14 @@ class ReactiveModeEngine:
         market_channel = PolymarketMarketChannel(
             url=self.config.market_ws_url,
             token_ids=tuple(self._bucket_token_ids.values()),
+            log_events=self.config.log_market_events,
             logger=self._log,
         )
         user_channel = PolymarketUserChannel(
             url=self.config.user_ws_url,
             condition_id=self.config.condition_id,
             auth=auth,
+            log_events=self.config.log_user_events,
             logger=self._log,
         )
 
@@ -511,8 +555,24 @@ class ReactiveModeEngine:
             )
             self.submit_weather_high(event)
 
+        def _on_push_event(event_name: str, payload: Mapping[str, Any], event_id: str | None) -> None:
+            if not self.config.log_push_events:
+                return
+            station_code = _first_str(payload, "station_code", default=self.config.station_code) or ""
+            payload_logic = _first_str(payload, "logic", default="") or ""
+            payload_timestamp = _first_str(payload, "timestamp", default="") or ""
+            self._log(
+                "wethr_push_event "
+                f"event={event_name} station={station_code} logic={payload_logic or self.config.logic} "
+                f"event_id={event_id or ''} timestamp={payload_timestamp}"
+            )
+
         thread = threading.Thread(
-            target=lambda: service.run(_callback, emit_startup_highs=True),
+            target=lambda: service.run(
+                _callback,
+                emit_startup_highs=True,
+                on_push_event=_on_push_event,
+            ),
             daemon=True,
             name="wethr-high-listener",
         )

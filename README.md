@@ -121,6 +121,11 @@ set -a && source .env && set +a
   --models GEFS,ECMWF-IFS,ICON,UKMO
 ```
 
+Optional real-time visibility flags:
+- `--log-market-events`: print parsed market WS bid/ask updates.
+- `--log-user-events`: print parsed user WS fill updates.
+- `--log-push-events`: print Wethr push events (including `observation` and `new_high`) to verify stream flow.
+
 ## Notes
 
 - The project uses a `src/` layout.

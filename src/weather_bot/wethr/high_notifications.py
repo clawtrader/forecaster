@@ -418,6 +418,7 @@ class WethrHighNotificationService:
         on_high_update: Callable[[HighUpdate], None],
         *,
         emit_startup_highs: bool = False,
+        on_push_event: Callable[[str, Mapping[str, Any], str | None], None] | None = None,
     ) -> None:
         """Run forever, invoking callback for each new station high."""
 
@@ -435,11 +436,15 @@ class WethrHighNotificationService:
                     if payload is None:
                         continue
 
+                    payload_id = _get_str(payload, "id")
+                    resolved_event_id = event.event_id or (payload_id or None)
+                    if on_push_event is not None:
+                        on_push_event(event.event, payload, resolved_event_id)
+
                     updates = self.tracker.consume_push_event(event.event, payload)
                     for update in updates:
                         on_high_update(update)
 
-                    payload_id = _get_str(payload, "id")
                     if payload_id:
                         self.stream.last_event_id = payload_id
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
