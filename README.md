@@ -45,6 +45,17 @@ service.run(on_high_update)
 
 Reference station metadata is in `docs/polymarket_station_reference.yaml`.
 
+## Forecast Entry Buckets
+
+Compute first-entry bucket candidates from Wethr forecasts for London (`EGLC`), Paris (`LFPG`), and Munich (`EDDM`):
+
+```bash
+set -a && source .env && set +a
+.venv/bin/python scripts/wethr_entry_bucket.py --stations EGLC,LFPG,EDDM
+```
+
+The recommendation applies a WU current-high floor (buckets below current `wethr_high` are removed).
+
 ## Notes
 
 - The project uses a `src/` layout.
