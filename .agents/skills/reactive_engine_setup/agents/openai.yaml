@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reactive Engine Setup"
+  short_description: "Run reactive_engine in tmux with fast log streaming"
+  default_prompt: "Use $reactive_engine_setup to provide tmux startup, in-session log piping, reactive engine command, and tail command."
