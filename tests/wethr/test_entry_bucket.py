@@ -7,10 +7,14 @@ from weather_bot.wethr.entry_bucket import (
     US_MODEL_RUN_SCHEDULE,
     apply_current_high_floor,
     build_entry_bucket_recommendation_from_rows,
+    compute_interval_error_metrics,
+    effective_probability_sigma,
     estimate_bucket_probabilities,
     fetch_current_high_c,
     fetch_forecasts,
+    metar_interval_half_step_native,
     model_run_schedule_for_station,
+    observed_high_interval,
 )
 from weather_bot.wethr.high_notifications import CurrentStationHigh
 
@@ -21,6 +25,50 @@ def test_estimate_bucket_probabilities_prefers_modal_bucket() -> None:
     assert probs
     assert probs[0][0] == 10
     assert abs(sum(prob for _, prob in probs) - 1.0) < 1e-9
+
+
+def test_metar_interval_helpers_for_paris_station() -> None:
+    half_step = metar_interval_half_step_native(station_code="LFPG", station_units="celsius")
+    assert abs(half_step - 0.5) < 1e-9
+
+    low, high = observed_high_interval(
+        observed_high=17.0,
+        station_code="LFPG",
+        station_units="celsius",
+    )
+    assert abs(low - 16.5) < 1e-9
+    assert abs(high - 17.5) < 1e-9
+
+
+def test_compute_interval_error_metrics_uses_interval_deadzone() -> None:
+    metrics = compute_interval_error_metrics(
+        predicted_highs=(17.2, 17.8, 15.0),
+        observed_highs=(17.0, 17.0, 17.0),
+        station_code="LFPG",
+        station_units="celsius",
+    )
+
+    assert metrics.count == 3
+    assert round(metrics.mae, 6) == round((0.0 + 0.3 + 1.5) / 3.0, 6)
+    assert round(metrics.bias, 6) == round((0.0 + 0.3 - 1.5) / 3.0, 6)
+    assert round(metrics.rmse, 6) == round(((0.0**2 + 0.3**2 + 1.5**2) / 3.0) ** 0.5, 6)
+
+
+def test_effective_probability_sigma_applies_paris_floor() -> None:
+    sigma_c = effective_probability_sigma(
+        station_code="LFPG",
+        sigma_native=0.5,
+        station_units="celsius",
+    )
+    assert 0.98 < sigma_c < 0.99
+    assert 1.76 < (sigma_c * (9.0 / 5.0)) < 1.78
+
+    sigma_other = effective_probability_sigma(
+        station_code="EGLC",
+        sigma_native=0.5,
+        station_units="celsius",
+    )
+    assert sigma_other == 0.5
 
 
 def test_build_entry_bucket_recommendation_filters_to_00z_and_remaining_hours() -> None:
@@ -156,9 +204,90 @@ def test_current_high_floor_removes_buckets_below_high() -> None:
     )
 
     assert recommendation.current_high == 10.6
+    assert recommendation.current_high_interval_low == 10.6
+    assert recommendation.current_high_interval_high == 10.6
     assert recommendation.recommended_bucket is not None
     assert recommendation.recommended_bucket >= 11
     assert all(bucket >= 11 for bucket, _ in recommendation.bucket_probabilities)
+
+
+def test_paris_recommendation_sets_interval_metadata_for_current_high() -> None:
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="LFPG",
+        forecast_rows=[
+            {
+                "model": "ICON",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T12:00:00Z",
+                "temperature_c": 10.8,
+            },
+            {
+                "model": "UKMO",
+                "run_time": "2026-03-06T00:00:00Z",
+                "valid_time": "2026-03-06T12:00:00Z",
+                "temperature_c": 10.2,
+            },
+        ],
+        target_local_date="2026-03-06",
+        as_of_utc=datetime(2026, 3, 6, 10, 0, tzinfo=UTC),
+        current_high=10.0,
+        models="ICON,UKMO",
+        sigma_c=0.5,
+    )
+
+    assert recommendation.current_high_interval_low == 9.5
+    assert recommendation.current_high_interval_high == 10.5
+    assert recommendation.sigma_effective is not None
+    assert recommendation.sigma_effective > 0.5
+
+
+def test_paris_recommendation_uses_model_bias_and_skill_calibration() -> None:
+    recommendation = build_entry_bucket_recommendation_from_rows(
+        station_code="LFPG",
+        forecast_rows=[
+            {
+                "model": "ICON",
+                "run_time": "2026-03-08T00:00:00Z",
+                "valid_time": "2026-03-08T13:00:00Z",
+                "temperature_c": 16.4,
+            },
+            {
+                "model": "UKMO",
+                "run_time": "2026-03-08T00:00:00Z",
+                "valid_time": "2026-03-08T13:00:00Z",
+                "temperature_c": 17.1,
+            },
+            {
+                "model": "ARPEGE",
+                "run_time": "2026-03-08T00:00:00Z",
+                "valid_time": "2026-03-08T13:00:00Z",
+                "temperature_c": 16.9,
+            },
+            {
+                "model": "GEFS",
+                "run_time": "2026-03-08T00:00:00Z",
+                "valid_time": "2026-03-08T13:00:00Z",
+                "temperature_c": 17.8,
+            },
+            {
+                "model": "ECMWF-IFS",
+                "run_time": "2026-03-08T00:00:00Z",
+                "valid_time": "2026-03-08T13:00:00Z",
+                "temperature_c": 17.1,
+            },
+        ],
+        target_local_date="2026-03-08",
+        as_of_utc=datetime(2026, 3, 8, 12, 0, tzinfo=UTC),
+        models="ICON,UKMO,ARPEGE,GEFS,ECMWF-IFS",
+        current_high=12.0,
+        sigma_c=0.9,
+    )
+
+    # Raw mean is 17.06C; calibrated blend is lower after warm-bias correction.
+    assert recommendation.expected_high is not None
+    assert abs(recommendation.expected_high - 16.60) < 0.02
+    assert recommendation.recommended_bucket in {16, 17}
+    assert recommendation.bucket_probabilities[0][0] in {16, 17}
 
 
 def test_apply_current_high_floor_falls_back_to_floor_bucket_when_empty() -> None:

@@ -84,6 +84,54 @@ SUPPORTED_FORECAST_MODELS: frozenset[str] = frozenset(
         "HRRR_PREV",
     }
 )
+METAR_INTERVAL_HALF_STEP_C = 0.5
+METAR_ROUNDING_STD_C = METAR_INTERVAL_HALF_STEP_C / math.sqrt(3.0)
+PARIS_TRAINING_SIGMA_F = 1.69
+PARIS_SIGMA_FLOOR_F = math.sqrt(PARIS_TRAINING_SIGMA_F**2 + (METAR_ROUNDING_STD_C * (9.0 / 5.0)) ** 2)
+STATION_METAR_INTERVAL_HALF_STEP_C: dict[str, float] = {
+    "LFPG": METAR_INTERVAL_HALF_STEP_C,
+}
+STATION_SIGMA_FLOOR_C: dict[str, float] = {
+    "LFPG": PARIS_SIGMA_FLOOR_F * (5.0 / 9.0),
+}
+PARIS_WINDOW_BLEND_WEIGHTS: dict[int, float] = {
+    7: 0.50,
+    14: 0.30,
+    30: 0.15,
+    90: 0.05,
+}
+PARIS_MODEL_METRICS_F: dict[str, dict[int, dict[str, float]]] = {
+    "UKMO": {
+        7: {"mae": 0.4, "bias": 0.3, "n": 6},
+        14: {"mae": 1.3, "bias": 0.6, "n": 13},
+        30: {"mae": 1.2, "bias": 0.7, "n": 20},
+        90: {"mae": 1.2, "bias": 0.7, "n": 20},
+    },
+    "ICON": {
+        7: {"mae": 0.5, "bias": 0.3, "n": 6},
+        14: {"mae": 1.2, "bias": 0.8, "n": 13},
+        30: {"mae": 1.1, "bias": 0.8, "n": 20},
+        90: {"mae": 1.1, "bias": 0.8, "n": 20},
+    },
+    "ARPEGE": {
+        7: {"mae": 1.2, "bias": -0.6, "n": 6},
+        14: {"mae": 1.6, "bias": 0.4, "n": 13},
+        30: {"mae": 1.5, "bias": 0.7, "n": 20},
+        90: {"mae": 1.5, "bias": 0.7, "n": 20},
+    },
+    "GEFS": {
+        7: {"mae": 1.4, "bias": 0.6, "n": 6},
+        14: {"mae": 2.1, "bias": 1.4, "n": 13},
+        30: {"mae": 2.2, "bias": 1.6, "n": 20},
+        90: {"mae": 2.2, "bias": 1.6, "n": 20},
+    },
+    "ECMWF-IFS": {
+        7: {"mae": 1.5, "bias": 1.0, "n": 6},
+        14: {"mae": 2.2, "bias": 1.5, "n": 13},
+        30: {"mae": 1.9, "bias": 1.5, "n": 20},
+        90: {"mae": 1.9, "bias": 1.5, "n": 20},
+    },
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +167,19 @@ class EntryBucketRecommendation:
     model_highs: tuple[ModelHigh, ...]
     models_missing: tuple[str, ...]
     bucket_probabilities: tuple[tuple[int, float], ...]
+    current_high_interval_low: float | None = None
+    current_high_interval_high: float | None = None
+    sigma_effective: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalErrorMetrics:
+    """Signed-error metrics where observed highs are treated as an interval."""
+
+    count: int
+    mae: float
+    bias: float
+    rmse: float
 
 
 def recommend_entry_bucket_from_api(
@@ -291,13 +352,39 @@ def build_entry_bucket_recommendation_from_rows(
         )
 
     missing = tuple(model_key for model_key in model_keys if model_key not in per_model)
-    highs = [item.high for item in model_highs]
-    bucket_probs = estimate_bucket_probabilities(highs, sigma_c=sigma_c)
-    bucket_probs = apply_current_high_floor(bucket_probs, current_high=current_high)
+    weighted_highs = _calibrated_weighted_model_highs(
+        station_code=station_code,
+        station_units=resolved_units,
+        model_highs=model_highs,
+    )
+    highs = [high for _, high, _ in weighted_highs]
+    sample_weights = [weight for _, _, weight in weighted_highs]
+    sigma_effective = effective_probability_sigma(
+        station_code=station_code,
+        sigma_native=sigma_c,
+        station_units=resolved_units,
+    )
+    bucket_probs = estimate_bucket_probabilities(
+        highs,
+        sigma_c=sigma_effective,
+        sample_weights=sample_weights,
+    )
+    interval_low: float | None = None
+    interval_high: float | None = None
+    current_high_floor = current_high
+    if current_high is not None:
+        interval_low, interval_high = observed_high_interval(
+            observed_high=current_high,
+            station_code=station_code,
+            station_units=resolved_units,
+        )
+        # For rounded METAR-only highs, floor on interval lower bound to avoid over-pruning.
+        current_high_floor = interval_low
+    bucket_probs = apply_current_high_floor(bucket_probs, current_high=current_high_floor)
     recommended_bucket = bucket_probs[0][0] if bucket_probs else None
-    expected_high = sum(highs) / len(highs) if highs else None
-    if expected_high is not None and current_high is not None:
-        expected_high = max(expected_high, current_high)
+    expected_high = _weighted_mean(highs, sample_weights)
+    if expected_high is not None and current_high_floor is not None:
+        expected_high = max(expected_high, current_high_floor)
 
     return EntryBucketRecommendation(
         station_code=station_code,
@@ -311,6 +398,9 @@ def build_entry_bucket_recommendation_from_rows(
         model_highs=tuple(model_highs),
         models_missing=missing,
         bucket_probabilities=bucket_probs,
+        current_high_interval_low=interval_low,
+        current_high_interval_high=interval_high,
+        sigma_effective=sigma_effective,
     )
 
 
@@ -319,6 +409,7 @@ def estimate_bucket_probabilities(
     *,
     sigma_c: float = 0.9,
     pad_buckets: int = 2,
+    sample_weights: Iterable[float] | None = None,
 ) -> tuple[tuple[int, float], ...]:
     """Estimate integer-bucket probabilities from per-model high samples."""
 
@@ -327,17 +418,28 @@ def estimate_bucket_probabilities(
         return ()
     if sigma_c <= 0:
         raise ValueError("sigma_c must be positive")
+    if sample_weights is None:
+        weights = [1.0 for _ in samples]
+    else:
+        weights = [float(value) for value in sample_weights]
+        if len(weights) != len(samples):
+            raise ValueError("sample_weights must match highs_c length")
+        if any(weight < 0 for weight in weights):
+            raise ValueError("sample_weights cannot be negative")
+        if sum(weights) <= 0:
+            raise ValueError("sample_weights must sum to a positive value")
 
     bucket_min = math.floor(min(samples)) - pad_buckets
     bucket_max = math.ceil(max(samples)) + pad_buckets
     raw_scores: dict[int, float] = {}
+    weight_total = sum(weights)
 
     for bucket in range(bucket_min, bucket_max + 1):
         score = 0.0
-        for sample in samples:
+        for sample, weight in zip(samples, weights):
             z = (bucket - sample) / sigma_c
-            score += math.exp(-0.5 * z * z)
-        raw_scores[bucket] = score / len(samples)
+            score += weight * math.exp(-0.5 * z * z)
+        raw_scores[bucket] = score / weight_total
 
     total = sum(raw_scores.values())
     if total == 0:
@@ -369,6 +471,182 @@ def apply_current_high_floor(
 
     renormalized = tuple((bucket, prob / total) for bucket, prob in filtered)
     return tuple(sorted(renormalized, key=lambda item: item[1], reverse=True))
+
+
+def metar_interval_half_step_native(
+    *,
+    station_code: str,
+    station_units: str | None = None,
+) -> float:
+    """Return station-native METAR rounding half-step for interval-aware calibration."""
+
+    half_step_c = STATION_METAR_INTERVAL_HALF_STEP_C.get(station_code.strip().upper())
+    if half_step_c is None:
+        return 0.0
+
+    units = (station_units or _station_units(station_code)).strip().lower()
+    if units == "celsius":
+        return half_step_c
+    if units == "fahrenheit":
+        return half_step_c * (9.0 / 5.0)
+    return 0.0
+
+
+def observed_high_interval(
+    *,
+    observed_high: float,
+    station_code: str,
+    station_units: str | None = None,
+) -> tuple[float, float]:
+    """Return [low, high] interval for an observed high under station rounding rules."""
+
+    half_step = metar_interval_half_step_native(
+        station_code=station_code,
+        station_units=station_units,
+    )
+    if half_step <= 0:
+        return observed_high, observed_high
+    return observed_high - half_step, observed_high + half_step
+
+
+def compute_interval_error_metrics(
+    *,
+    predicted_highs: Iterable[float],
+    observed_highs: Iterable[float],
+    station_code: str,
+    station_units: str | None = None,
+    interval_half_step: float | None = None,
+) -> IntervalErrorMetrics:
+    """Compute bias/MAE/RMSE using interval-based observed highs."""
+
+    predictions = [float(value) for value in predicted_highs]
+    observations = [float(value) for value in observed_highs]
+    if len(predictions) != len(observations):
+        raise ValueError("predicted_highs and observed_highs must have equal length")
+    if not predictions:
+        return IntervalErrorMetrics(count=0, mae=0.0, bias=0.0, rmse=0.0)
+
+    half_step = (
+        float(interval_half_step)
+        if interval_half_step is not None
+        else metar_interval_half_step_native(
+            station_code=station_code,
+            station_units=station_units,
+        )
+    )
+    errors = [
+        _interval_signed_error(
+            prediction=prediction,
+            observation=observation,
+            half_step=half_step,
+        )
+        for prediction, observation in zip(predictions, observations)
+    ]
+
+    count = len(errors)
+    mae = sum(abs(error) for error in errors) / count
+    bias = sum(errors) / count
+    rmse = math.sqrt(sum(error * error for error in errors) / count)
+    return IntervalErrorMetrics(count=count, mae=mae, bias=bias, rmse=rmse)
+
+
+def effective_probability_sigma(
+    *,
+    station_code: str,
+    sigma_native: float,
+    station_units: str | None = None,
+) -> float:
+    """Return station-native sigma with station floor calibration applied."""
+
+    if sigma_native <= 0:
+        raise ValueError("sigma_native must be positive")
+
+    floor_c = STATION_SIGMA_FLOOR_C.get(station_code.strip().upper())
+    if floor_c is None:
+        return sigma_native
+
+    units = (station_units or _station_units(station_code)).strip().lower()
+    if units == "fahrenheit":
+        floor_native = floor_c * (9.0 / 5.0)
+    else:
+        floor_native = floor_c
+    return max(sigma_native, floor_native)
+
+
+def _calibrated_weighted_model_highs(
+    *,
+    station_code: str,
+    station_units: str,
+    model_highs: Iterable[ModelHigh],
+) -> tuple[tuple[str, float, float], ...]:
+    """Return (model, bias-corrected high, normalized weight) for blending."""
+
+    station = station_code.strip().upper()
+    items = tuple(model_highs)
+    if not items:
+        return ()
+
+    if station != "LFPG":
+        uniform = 1.0 / len(items)
+        return tuple((item.model, item.high, uniform) for item in items)
+
+    weighted: list[tuple[str, float, float]] = []
+    raw_scores: list[float] = []
+    for item in items:
+        bias_native = _paris_blended_metric_native(
+            model=item.model,
+            metric="bias",
+            station_units=station_units,
+        )
+        mae_native = _paris_blended_metric_native(
+            model=item.model,
+            metric="mae",
+            station_units=station_units,
+        )
+        corrected_high = item.high - bias_native
+        # Smooth inverse-MAE weight; floor prevents overweighting tiny MAE samples.
+        score = 1.0 / max(mae_native, 0.15)
+        weighted.append((item.model, corrected_high, score))
+        raw_scores.append(score)
+
+    total = sum(raw_scores)
+    if total <= 0:
+        uniform = 1.0 / len(items)
+        return tuple((item.model, item.high, uniform) for item in items)
+
+    return tuple((model, high, score / total) for model, high, score in weighted)
+
+
+def _paris_blended_metric_native(
+    *,
+    model: str,
+    metric: str,
+    station_units: str,
+) -> float:
+    model_key = model.strip().upper()
+    rows = PARIS_MODEL_METRICS_F.get(model_key)
+    if not rows:
+        return 0.0 if metric == "bias" else 1.0
+
+    weighted_sum = 0.0
+    weight_total = 0.0
+    for window, base_weight in PARIS_WINDOW_BLEND_WEIGHTS.items():
+        values = rows.get(window)
+        if not values:
+            continue
+        value = float(values.get(metric, 0.0))
+        sample_size = float(values.get("n", 0.0))
+        sample_reliability = sample_size / (sample_size + 10.0) if sample_size > 0 else 0.0
+        blend_weight = base_weight * sample_reliability
+        if blend_weight <= 0:
+            continue
+        weighted_sum += value * blend_weight
+        weight_total += blend_weight
+
+    if weight_total <= 0:
+        fallback = 0.0 if metric == "bias" else 1.0
+        return _f_to_native(fallback, station_units=station_units)
+    return _f_to_native(weighted_sum / weight_total, station_units=station_units)
 
 
 def fetch_current_high_native(
@@ -597,5 +875,37 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+def _weighted_mean(values: Iterable[float], weights: Iterable[float]) -> float | None:
+    value_list = [float(value) for value in values]
+    weight_list = [float(weight) for weight in weights]
+    if not value_list:
+        return None
+    if len(value_list) != len(weight_list):
+        raise ValueError("values and weights must have equal length")
+    total = sum(weight_list)
+    if total <= 0:
+        return sum(value_list) / len(value_list)
+    return sum(value * weight for value, weight in zip(value_list, weight_list)) / total
+
+
+def _f_to_native(value_f: float, *, station_units: str) -> float:
+    units = station_units.strip().lower()
+    if units == "fahrenheit":
+        return value_f
+    if units == "celsius":
+        return value_f * (5.0 / 9.0)
+    return value_f
+
+
 def _iso_z(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _interval_signed_error(*, prediction: float, observation: float, half_step: float) -> float:
+    lower = observation - half_step
+    upper = observation + half_step
+    if prediction < lower:
+        return prediction - lower
+    if prediction > upper:
+        return prediction - upper
+    return 0.0
