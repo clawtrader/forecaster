@@ -90,13 +90,32 @@ After successful sell (or no held position), the engine:
 
 `edge >= min_edge` is required to buy.
 
-5. places limit buy:
+5. chooses buy size in shares:
 
-- price: current best ask (clamped to valid tick-like bounds in code)
-- size: `order_size`
-- order type path: limit GTC via `place_limit_buy`
+- if `buy_size_sequence` is set, use sequential sizes per successful rotation:
+  - first rotation uses first value
+  - second and later rotations use the second value (or last value if more were provided)
+- otherwise fallback to `order_size`
+
+6. places buy order based on `buy_mode`:
+
+- `buy_mode=limit`:
+  - price: current best ask (clamped)
+  - size: selected shares
+  - order type path: limit `GTC` via `place_limit_buy`
+- `buy_mode=market`:
+  - computes notional: `amount_usdc = selected_shares * best_ask`
+  - order path: market buy via `place_market_buy`
+  - order type controlled by `market_buy_order_type` (`FOK` or `FAK`)
 
 If edge is below threshold or ask is missing, no buy is placed.
+
+### Sell order type
+
+Market sell order type is configurable with `market_sell_order_type` (`FOK` or `FAK`).
+
+- `FOK`: full immediate fill or fail.
+- `FAK`: immediate partial fill allowed; remainder canceled.
 
 ## Position State
 
@@ -113,6 +132,13 @@ At startup you pass initial position via:
 - `--held-size`
 
 These should match actual account holdings to avoid sell-size errors.
+
+You can control entry rotation sizing via:
+
+- `--buy-size-seq` (for example `10,15`)
+- `--buy-mode` (`limit` or `market`)
+- `--market-buy-order-type` (`FOK` or `FAK`)
+- `--market-sell-order-type` (`FOK` or `FAK`)
 
 ## WS / Push Observability
 

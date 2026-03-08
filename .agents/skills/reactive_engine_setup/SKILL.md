@@ -14,6 +14,8 @@ The response must always include:
 3. reactive engine command
 4. tail command from another terminal
 
+Default execution style is market mode (not limit mode), unless the user explicitly asks otherwise.
+
 ## Required Output Format
 
 Always output these sections in this order.
@@ -46,13 +48,20 @@ tail -n 200 -F /root/weather-bot/logs/<log_file>.log
 - Keep `PYTHONUNBUFFERED=1` and `-u` on Python command.
 - Include `mkdir -p logs` so directory exists.
 - Preserve all user-specified reactive-engine flags exactly.
-- If the user asks for market-buy behavior, include:
+- Always provide a market command profile by default:
   - `--buy-mode market`
-  - `--market-buy-amount-usd <amount>`
-  - explicit order types (`--market-buy-order-type`, `--market-sell-order-type`) when requested.
+  - `--rebalance-mode buy_first`
+  - `--market-buy-amount-usd <amount>` (default to `10` if user did not specify an amount)
+  - `--market-buy-order-type FAK`
+  - `--market-sell-order-type FAK`
+  - `--trigger-sources new_high,observation`
+  - `--forecast-refresh-seconds 0`
+  - `--min-edge -1`
+- Keep `--held-bucket` and `--held-size` aligned to the user's current manually held position.
+- Use `--logic wu` unless the user explicitly requests `nws`.
+- Only switch to non-market/limit mode if the user explicitly requests it.
 
 ## Naming Conventions
 
 - Session name: `<station>-reactive-<mmdd>` or user-provided name.
 - Log file: `<station>_reactive_<YYYY-MM-DD>.log`.
-

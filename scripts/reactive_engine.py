@@ -28,7 +28,53 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-date", default=None, help="Optional local target date YYYY-MM-DD.")
     parser.add_argument("--held-bucket", type=int, default=None, help="Current manually-held bucket.")
     parser.add_argument("--held-size", type=float, default=0.0, help="Current manually-held size.")
-    parser.add_argument("--order-size", type=float, default=5.0, help="Buy size for bucket rotation.")
+    parser.add_argument(
+        "--order-size",
+        type=float,
+        default=5.0,
+        help="Default buy size (shares) for bucket rotation when --buy-size-seq is not set.",
+    )
+    parser.add_argument(
+        "--buy-size-seq",
+        default="",
+        help=(
+            "Optional comma-separated buy sizes (shares) for successive rotations. "
+            "Example: 10,15 (first rotation=10, second+=15)."
+        ),
+    )
+    parser.add_argument(
+        "--buy-mode",
+        default="limit",
+        choices=("limit", "market"),
+        help="Buy execution mode for rebalance entries.",
+    )
+    parser.add_argument(
+        "--rebalance-mode",
+        default="sell_first",
+        choices=("sell_first", "buy_first"),
+        help="Whether to sell invalidated bucket first or buy target first.",
+    )
+    parser.add_argument(
+        "--market-buy-amount-usd",
+        type=float,
+        default=None,
+        help=(
+            "Optional fixed USDC notional for market buys. "
+            "If set, overrides share-derived notional in market buy mode."
+        ),
+    )
+    parser.add_argument(
+        "--market-buy-order-type",
+        default="FAK",
+        choices=("FOK", "FAK"),
+        help="Order type for market buys (used only when --buy-mode market).",
+    )
+    parser.add_argument(
+        "--market-sell-order-type",
+        default="FOK",
+        choices=("FOK", "FAK"),
+        help="Order type for market sells when exiting invalidated buckets.",
+    )
     parser.add_argument("--min-edge", type=float, default=0.03, help="Minimum edge to enter new bucket.")
     parser.add_argument(
         "--forecast-refresh-seconds",
@@ -37,10 +83,34 @@ def parse_args() -> argparse.Namespace:
         help="Periodic forecast refresh interval.",
     )
     parser.add_argument(
+        "--logics",
+        default="wu,nws",
+        help="Comma-separated Wethr logics for high tracking (default: wu,nws).",
+    )
+    parser.add_argument(
         "--logic",
-        default="wu",
+        default=None,
         choices=("wu", "nws"),
-        help="Wethr logic for high tracking.",
+        help="Deprecated alias for single-logic mode.",
+    )
+    parser.add_argument(
+        "--trigger-sources",
+        default="new_high,observation",
+        help=(
+            "Comma-separated Wethr push event sources that trigger rebalance. "
+            "Default: new_high,observation. Example: new_high,observation"
+        ),
+    )
+    parser.add_argument(
+        "--high-poll-seconds",
+        type=float,
+        default=20.0,
+        help="Fallback poll interval (seconds) for wethr_high checks; 0 disables polling.",
+    )
+    parser.add_argument(
+        "--allow-selling",
+        action="store_true",
+        help="Allow exiting invalidated buckets (default is buy-only, no sells).",
     )
     parser.add_argument(
         "--log-market-events",
@@ -101,6 +171,60 @@ def parse_bucket_tokens(raw_items: list[str]) -> dict[int, str]:
     return mapping
 
 
+def parse_buy_size_sequence(raw: str) -> tuple[float, ...] | None:
+    if not raw.strip():
+        return None
+    values: list[float] = []
+    for part in raw.split(","):
+        value_raw = part.strip()
+        if not value_raw:
+            continue
+        try:
+            value = float(value_raw)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid buy size '{value_raw}' in --buy-size-seq.") from exc
+        if value <= 0:
+            raise SystemExit("--buy-size-seq values must be positive.")
+        values.append(value)
+    return tuple(values) or None
+
+
+def parse_trigger_sources(raw: str) -> tuple[str, ...]:
+    allowed = {"new_high", "observation", "dsm", "cli"}
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        source = part.strip().lower()
+        if not source or source in seen:
+            continue
+        if source not in allowed:
+            raise SystemExit(
+                f"Invalid trigger source '{source}'. Allowed: {sorted(allowed)}"
+            )
+        parsed.append(source)
+        seen.add(source)
+    if not parsed:
+        raise SystemExit("At least one trigger source is required.")
+    return tuple(parsed)
+
+
+def parse_logics(raw: str) -> tuple[str, ...]:
+    allowed = {"wu", "nws"}
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        logic = part.strip().lower()
+        if not logic or logic in seen:
+            continue
+        if logic not in allowed:
+            raise SystemExit(f"Invalid logic '{logic}'. Allowed: {sorted(allowed)}")
+        parsed.append(logic)
+        seen.add(logic)
+    if not parsed:
+        raise SystemExit("At least one logic is required.")
+    return tuple(parsed)
+
+
 async def run() -> None:
     args = parse_args()
 
@@ -130,6 +254,9 @@ async def run() -> None:
         )
 
     bucket_tokens = parse_bucket_tokens(args.bucket_token)
+    buy_size_sequence = parse_buy_size_sequence(args.buy_size_seq)
+    trigger_sources = parse_trigger_sources(args.trigger_sources)
+    logics = parse_logics(args.logic or args.logics)
     forecast_models = tuple(part.strip().upper() for part in args.models.split(",") if part.strip()) or None
 
     gateway = PyClobExecutionGateway(
@@ -150,10 +277,19 @@ async def run() -> None:
         held_bucket=args.held_bucket,
         held_size=args.held_size,
         order_size=args.order_size,
+        buy_size_sequence=buy_size_sequence,
+        buy_mode=args.buy_mode,
+        rebalance_mode=args.rebalance_mode,
+        market_buy_amount_usd=args.market_buy_amount_usd,
+        market_buy_order_type=args.market_buy_order_type,
+        market_sell_order_type=args.market_sell_order_type,
         min_edge=args.min_edge,
         target_local_date=args.target_date,
         forecast_models=forecast_models,
-        logic=args.logic,
+        logics=logics,
+        trigger_sources=trigger_sources,
+        high_poll_seconds=args.high_poll_seconds,
+        buy_only=not args.allow_selling,
         forecast_refresh_seconds=args.forecast_refresh_seconds,
         market_ws_url=market_ws_url or "wss://ws-subscriptions-clob.polymarket.com/ws/market",
         user_ws_url=user_ws_url or "wss://ws-subscriptions-clob.polymarket.com/ws/user",
