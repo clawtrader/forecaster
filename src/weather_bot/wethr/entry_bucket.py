@@ -11,6 +11,9 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from weather_bot.wethr.high_notifications import DEFAULT_WETHR_OBSERVATIONS_URL, fetch_current_station_highs
+from weather_bot.wethr.report_calibration import station_report_calibration
+from weather_bot.wethr.resolution_policy import StationResolutionPolicy, station_resolution_policy
 from weather_bot.wethr.stations import (
     station_codes,
     station_timezones_by_code,
@@ -24,6 +27,7 @@ ENTRY_MODELS_00Z = (
     "ECMWF-IFS",
     "ICON",
     "GEM-GDPS",
+    "GEM-HRDPS",
     "JMA",
     "UKMO",
     "ARPEGE",
@@ -33,6 +37,7 @@ INTERNATIONAL_MODEL_RUN_SCHEDULE: dict[str, set[int]] = {
     "ECMWF-IFS": {0},
     "ICON": {0},
     "GEM-GDPS": {0},
+    "GEM-HRDPS": {0},
     "JMA": {0},
     "UKMO": {0},
     "ARPEGE": {0},
@@ -88,49 +93,8 @@ METAR_INTERVAL_HALF_STEP_C = 0.5
 METAR_ROUNDING_STD_C = METAR_INTERVAL_HALF_STEP_C / math.sqrt(3.0)
 PARIS_TRAINING_SIGMA_F = 1.69
 PARIS_SIGMA_FLOOR_F = math.sqrt(PARIS_TRAINING_SIGMA_F**2 + (METAR_ROUNDING_STD_C * (9.0 / 5.0)) ** 2)
-STATION_METAR_INTERVAL_HALF_STEP_C: dict[str, float] = {
-    "LFPG": METAR_INTERVAL_HALF_STEP_C,
-}
 STATION_SIGMA_FLOOR_C: dict[str, float] = {
     "LFPG": PARIS_SIGMA_FLOOR_F * (5.0 / 9.0),
-}
-PARIS_WINDOW_BLEND_WEIGHTS: dict[int, float] = {
-    7: 0.50,
-    14: 0.30,
-    30: 0.15,
-    90: 0.05,
-}
-PARIS_MODEL_METRICS_F: dict[str, dict[int, dict[str, float]]] = {
-    "UKMO": {
-        7: {"mae": 0.4, "bias": 0.3, "n": 6},
-        14: {"mae": 1.3, "bias": 0.6, "n": 13},
-        30: {"mae": 1.2, "bias": 0.7, "n": 20},
-        90: {"mae": 1.2, "bias": 0.7, "n": 20},
-    },
-    "ICON": {
-        7: {"mae": 0.5, "bias": 0.3, "n": 6},
-        14: {"mae": 1.2, "bias": 0.8, "n": 13},
-        30: {"mae": 1.1, "bias": 0.8, "n": 20},
-        90: {"mae": 1.1, "bias": 0.8, "n": 20},
-    },
-    "ARPEGE": {
-        7: {"mae": 1.2, "bias": -0.6, "n": 6},
-        14: {"mae": 1.6, "bias": 0.4, "n": 13},
-        30: {"mae": 1.5, "bias": 0.7, "n": 20},
-        90: {"mae": 1.5, "bias": 0.7, "n": 20},
-    },
-    "GEFS": {
-        7: {"mae": 1.4, "bias": 0.6, "n": 6},
-        14: {"mae": 2.1, "bias": 1.4, "n": 13},
-        30: {"mae": 2.2, "bias": 1.6, "n": 20},
-        90: {"mae": 2.2, "bias": 1.6, "n": 20},
-    },
-    "ECMWF-IFS": {
-        7: {"mae": 1.5, "bias": 1.0, "n": 6},
-        14: {"mae": 2.2, "bias": 1.5, "n": 13},
-        30: {"mae": 1.9, "bias": 1.5, "n": 20},
-        90: {"mae": 1.9, "bias": 1.5, "n": 20},
-    },
 }
 
 
@@ -153,6 +117,16 @@ class ModelHigh:
 
 
 @dataclass(frozen=True, slots=True)
+class CalibratedModelHigh:
+    """Bias-adjusted model high and effective weight used for pricing."""
+
+    model: str
+    raw_high: float
+    calibrated_high: float
+    weight: float
+
+
+@dataclass(frozen=True, slots=True)
 class EntryBucketRecommendation:
     """Recommendation payload for first-entry bucket selection."""
 
@@ -167,6 +141,7 @@ class EntryBucketRecommendation:
     model_highs: tuple[ModelHigh, ...]
     models_missing: tuple[str, ...]
     bucket_probabilities: tuple[tuple[int, float], ...]
+    calibrated_model_highs: tuple[CalibratedModelHigh, ...] = ()
     current_high_interval_low: float | None = None
     current_high_interval_high: float | None = None
     sigma_effective: float | None = None
@@ -197,9 +172,10 @@ def recommend_entry_bucket_from_api(
 
     station_tz = _station_timezone(station_code)
     station_units = _station_units(station_code)
+    policy = station_resolution_policy(station_code)
     now_utc = _to_utc_datetime(as_of_utc or datetime.now(UTC))
-    local_day = _resolve_local_date(target_local_date, station_tz, now_utc)
-    start_utc, end_utc = _utc_window_for_local_day(local_day, station_tz)
+    local_day = _resolve_policy_local_date(target_local_date, station_tz, now_utc, policy)
+    start_utc, end_utc = _utc_window_for_station_day(local_day, station_tz, policy)
 
     rows = fetch_forecasts(
         api_key=api_key,
@@ -209,11 +185,15 @@ def recommend_entry_bucket_from_api(
         forecasts_url=forecasts_url,
         timeout_seconds=timeout_seconds,
     )
-    current_high = fetch_current_high_native(
-        api_key=api_key,
-        station_code=station_code,
-        timeout_seconds=timeout_seconds,
-    )
+    current_high: float | None = None
+    if _is_active_policy_day(local_day, station_tz, now_utc, policy):
+        current_high = fetch_current_high_native(
+            api_key=api_key,
+            station_code=station_code,
+            target_local_date=local_day,
+            as_of_utc=now_utc,
+            timeout_seconds=timeout_seconds,
+        )
     return build_entry_bucket_recommendation_from_rows(
         station_code=station_code,
         forecast_rows=rows,
@@ -287,6 +267,34 @@ def fetch_forecasts(
     return _coerce_forecast_rows(payload)
 
 
+def fetch_observations_history(
+    *,
+    api_key: str,
+    station_code: str,
+    start_time: str,
+    end_time: str,
+    observations_url: str = DEFAULT_WETHR_OBSERVATIONS_URL,
+    timeout_seconds: float = 20.0,
+) -> list[dict[str, Any]]:
+    """Fetch observation history rows from the Wethr observations endpoint."""
+
+    params = {
+        "station_code": station_code,
+        "start_time": start_time,
+        "end_time": end_time,
+    }
+    url = f"{observations_url}?{urlencode(params)}"
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    return _coerce_observation_rows(payload)
+
+
 def build_entry_bucket_recommendation_from_rows(
     *,
     station_code: str,
@@ -302,10 +310,12 @@ def build_entry_bucket_recommendation_from_rows(
 
     station_tz = _station_timezone(station_code)
     resolved_units = (station_units or _station_units(station_code)).lower()
-    target_day = _resolve_local_date(target_local_date, station_tz, as_of_utc)
+    policy = station_resolution_policy(station_code)
+    target_day = _resolve_policy_local_date(target_local_date, station_tz, as_of_utc, policy)
     model_specs = _resolve_model_specs(station_code, models=models)
     model_keys = tuple(spec.key for spec in model_specs)
     as_of = _to_utc_datetime(as_of_utc)
+    window_start_utc, window_end_utc = _station_day_window(target_day, station_tz, policy)
 
     per_model: dict[str, tuple[datetime, float]] = {}
     for row in forecast_rows:
@@ -317,7 +327,7 @@ def build_entry_bucket_recommendation_from_rows(
             continue
         if valid_time_utc < as_of:
             continue
-        if valid_time_utc.astimezone(station_tz).date() != target_day:
+        if valid_time_utc < window_start_utc or valid_time_utc >= window_end_utc:
             continue
 
         temp_native = _temperature_native(row, resolved_units)
@@ -357,8 +367,8 @@ def build_entry_bucket_recommendation_from_rows(
         station_units=resolved_units,
         model_highs=model_highs,
     )
-    highs = [high for _, high, _ in weighted_highs]
-    sample_weights = [weight for _, _, weight in weighted_highs]
+    highs = [item.calibrated_high for item in weighted_highs]
+    sample_weights = [item.weight for item in weighted_highs]
     sigma_effective = effective_probability_sigma(
         station_code=station_code,
         sigma_native=sigma_c,
@@ -396,6 +406,7 @@ def build_entry_bucket_recommendation_from_rows(
         recommended_bucket=recommended_bucket,
         expected_high=expected_high,
         model_highs=tuple(model_highs),
+        calibrated_model_highs=weighted_highs,
         models_missing=missing,
         bucket_probabilities=bucket_probs,
         current_high_interval_low=interval_low,
@@ -480,8 +491,8 @@ def metar_interval_half_step_native(
 ) -> float:
     """Return station-native METAR rounding half-step for interval-aware calibration."""
 
-    half_step_c = STATION_METAR_INTERVAL_HALF_STEP_C.get(station_code.strip().upper())
-    if half_step_c is None:
+    half_step_c = _station_settlement_half_step_c(station_code)
+    if half_step_c <= 0:
         return 0.0
 
     units = (station_units or _station_units(station_code)).strip().lower()
@@ -505,6 +516,8 @@ def observed_high_interval(
         station_units=station_units,
     )
     if half_step <= 0:
+        return observed_high, observed_high
+    if not _looks_like_settlement_integer(observed_high):
         return observed_high, observed_high
     return observed_high - half_step, observed_high + half_step
 
@@ -578,114 +591,151 @@ def _calibrated_weighted_model_highs(
     station_code: str,
     station_units: str,
     model_highs: Iterable[ModelHigh],
-) -> tuple[tuple[str, float, float], ...]:
+) -> tuple[CalibratedModelHigh, ...]:
     """Return (model, bias-corrected high, normalized weight) for blending."""
 
-    station = station_code.strip().upper()
     items = tuple(model_highs)
     if not items:
         return ()
 
-    if station != "LFPG":
+    report = station_report_calibration(station_code)
+    if report is None:
         uniform = 1.0 / len(items)
-        return tuple((item.model, item.high, uniform) for item in items)
+        return tuple(
+            CalibratedModelHigh(
+                model=item.model,
+                raw_high=item.high,
+                calibrated_high=item.high,
+                weight=uniform,
+            )
+            for item in items
+        )
 
-    weighted: list[tuple[str, float, float]] = []
+    weighted: list[tuple[str, float, float, float]] = []
     raw_scores: list[float] = []
     for item in items:
-        bias_native = _paris_blended_metric_native(
-            model=item.model,
-            metric="bias",
+        bias_offset_f = report.model_bias_offsets_f.get(item.model, 0.0)
+        bias_offset_native = _f_to_native(bias_offset_f, station_units=station_units)
+        corrected_high = item.high + bias_offset_native
+        corrected_high = _apply_station_settlement_transform(
+            corrected_high,
+            station_code=station_code,
             station_units=station_units,
         )
-        mae_native = _paris_blended_metric_native(
-            model=item.model,
-            metric="mae",
-            station_units=station_units,
-        )
-        corrected_high = item.high - bias_native
-        # Smooth inverse-MAE weight; floor prevents overweighting tiny MAE samples.
-        score = 1.0 / max(mae_native, 0.15)
-        weighted.append((item.model, corrected_high, score))
+        score = max(report.model_weights.get(item.model, 0.0), 0.0)
+        weighted.append((item.model, item.high, corrected_high, score))
         raw_scores.append(score)
 
     total = sum(raw_scores)
     if total <= 0:
         uniform = 1.0 / len(items)
-        return tuple((item.model, item.high, uniform) for item in items)
+        return tuple(
+            CalibratedModelHigh(
+                model=item.model,
+                raw_high=item.high,
+                calibrated_high=item.high,
+                weight=uniform,
+            )
+            for item in items
+        )
 
-    return tuple((model, high, score / total) for model, high, score in weighted)
-
-
-def _paris_blended_metric_native(
-    *,
-    model: str,
-    metric: str,
-    station_units: str,
-) -> float:
-    model_key = model.strip().upper()
-    rows = PARIS_MODEL_METRICS_F.get(model_key)
-    if not rows:
-        return 0.0 if metric == "bias" else 1.0
-
-    weighted_sum = 0.0
-    weight_total = 0.0
-    for window, base_weight in PARIS_WINDOW_BLEND_WEIGHTS.items():
-        values = rows.get(window)
-        if not values:
-            continue
-        value = float(values.get(metric, 0.0))
-        sample_size = float(values.get("n", 0.0))
-        sample_reliability = sample_size / (sample_size + 10.0) if sample_size > 0 else 0.0
-        blend_weight = base_weight * sample_reliability
-        if blend_weight <= 0:
-            continue
-        weighted_sum += value * blend_weight
-        weight_total += blend_weight
-
-    if weight_total <= 0:
-        fallback = 0.0 if metric == "bias" else 1.0
-        return _f_to_native(fallback, station_units=station_units)
-    return _f_to_native(weighted_sum / weight_total, station_units=station_units)
+    return tuple(
+        CalibratedModelHigh(
+            model=model,
+            raw_high=raw_high,
+            calibrated_high=calibrated_high,
+            weight=score / total,
+        )
+        for model, raw_high, calibrated_high, score in weighted
+    )
 
 
 def fetch_current_high_native(
     *,
     api_key: str,
     station_code: str,
+    target_local_date: str | date | None = None,
+    as_of_utc: datetime | None = None,
+    observations_url: str = DEFAULT_WETHR_OBSERVATIONS_URL,
     timeout_seconds: float = 20.0,
 ) -> float | None:
-    """Fetch current `wethr_high` using WU logic in station-native units."""
+    """Fetch current station high using the station's market-resolution policy."""
 
-    from weather_bot.wethr.high_notifications import fetch_current_station_highs
+    policy = station_resolution_policy(station_code)
+    now_utc = _to_utc_datetime(as_of_utc or datetime.now(UTC))
+    station_tz = _station_timezone(station_code)
+    target_day = _resolve_policy_local_date(target_local_date, station_tz, now_utc, policy)
+    if not _is_active_policy_day(target_day, station_tz, now_utc, policy):
+        return None
+
+    if policy.current_high_strategy == "wethr_high":
+        try:
+            snapshots = fetch_current_station_highs(
+                api_key=api_key,
+                stations=(station_code,),
+                logic=policy.current_high_logic or "wu",
+                timeout_seconds=timeout_seconds,
+                base_url=observations_url,
+            )
+        except Exception:
+            return None
+
+        if not snapshots:
+            return None
+        return snapshots[0].value
+
+    resolved_units = _station_units(station_code)
+    window_start_utc, window_end_utc = _station_day_window(target_day, station_tz, policy)
+    history_end_utc = min(window_end_utc, now_utc)
+    if history_end_utc <= window_start_utc:
+        return None
 
     try:
-        snapshots = fetch_current_station_highs(
+        rows = fetch_observations_history(
             api_key=api_key,
-            stations=(station_code,),
-            logic="wu",
+            station_code=station_code,
+            start_time=_iso_z(window_start_utc),
+            end_time=_iso_z(history_end_utc),
+            observations_url=observations_url,
             timeout_seconds=timeout_seconds,
         )
     except Exception:
         return None
 
-    if not snapshots:
-        return None
+    observed_values: list[float] = []
+    for row in rows:
+        observation_time_utc = _parse_datetime_utc(row.get("observation_time"))
+        if observation_time_utc is None:
+            continue
+        if observation_time_utc < window_start_utc or observation_time_utc > history_end_utc:
+            continue
+        value_native = _observation_temperature_native(row, resolved_units)
+        if value_native is None:
+            continue
+        observed_values.append(value_native)
 
-    return snapshots[0].value
+    if not observed_values:
+        return None
+    return max(observed_values)
 
 
 def fetch_current_high_c(
     *,
     api_key: str,
     station_code: str,
+    target_local_date: str | date | None = None,
+    as_of_utc: datetime | None = None,
+    observations_url: str = DEFAULT_WETHR_OBSERVATIONS_URL,
     timeout_seconds: float = 20.0,
 ) -> float | None:
-    """Fetch current `wethr_high` using WU logic and return Celsius value."""
+    """Fetch current station high and return Celsius value."""
 
     native = fetch_current_high_native(
         api_key=api_key,
         station_code=station_code,
+        target_local_date=target_local_date,
+        as_of_utc=as_of_utc,
+        observations_url=observations_url,
         timeout_seconds=timeout_seconds,
     )
     if native is None:
@@ -726,7 +776,13 @@ def _resolve_model_specs(
     schedule = model_run_schedule_for_station(station_code)
     normalized_models = _normalize_model_input(models)
     if normalized_models is None:
-        selected = tuple(schedule.keys())
+        report = station_report_calibration(station_code)
+        if report is not None and report.model_weights:
+            selected = tuple(
+                model for model in report.model_weights if model in SUPPORTED_FORECAST_MODELS
+            )
+        else:
+            selected = tuple(schedule.keys())
     else:
         selected = normalized_models
 
@@ -784,16 +840,72 @@ def _coerce_forecast_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _resolve_local_date(
+def _coerce_observation_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("observations", "data", "results"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [row for row in value if isinstance(row, dict)]
+        if "observation_time" in payload:
+            return [payload]
+    return []
+
+
+def _resolve_policy_local_date(
     value: str | date | None,
     station_tz: ZoneInfo,
     now_utc: datetime,
+    policy: StationResolutionPolicy,
 ) -> date:
     if isinstance(value, date):
         return value
     if isinstance(value, str) and value.strip():
         return date.fromisoformat(value)
-    return now_utc.astimezone(station_tz).date()
+    local_now = now_utc.astimezone(station_tz)
+    current_day = local_now.date()
+    start_today = datetime.combine(
+        current_day,
+        time(policy.day_start_local_hour, policy.day_start_local_minute),
+        tzinfo=station_tz,
+    )
+    if local_now < start_today:
+        return current_day - timedelta(days=1)
+    return current_day
+
+
+def _station_day_window(
+    target_day: date,
+    station_tz: ZoneInfo,
+    policy: StationResolutionPolicy,
+) -> tuple[datetime, datetime]:
+    start_local = datetime.combine(
+        target_day,
+        time(policy.day_start_local_hour, policy.day_start_local_minute),
+        tzinfo=station_tz,
+    )
+    end_local = start_local + timedelta(days=1)
+    return start_local.astimezone(UTC), end_local.astimezone(UTC)
+
+
+def _is_active_policy_day(
+    target_day: date,
+    station_tz: ZoneInfo,
+    now_utc: datetime,
+    policy: StationResolutionPolicy,
+) -> bool:
+    active_day = _resolve_policy_local_date(None, station_tz, now_utc, policy)
+    return target_day == active_day
+
+
+def _utc_window_for_station_day(
+    target_day: date,
+    station_tz: ZoneInfo,
+    policy: StationResolutionPolicy,
+) -> tuple[str, str]:
+    start_utc, end_utc = _station_day_window(target_day, station_tz, policy)
+    return _iso_z(start_utc), _iso_z(end_utc)
 
 
 def _utc_window_for_local_day(target_day: date, station_tz: ZoneInfo) -> tuple[str, str]:
@@ -832,6 +944,22 @@ def _temperature_native(row: Mapping[str, Any], units: str) -> float | None:
     if temp_f is None:
         return None
     return (temp_f - 32.0) * (5.0 / 9.0)
+
+
+def _observation_temperature_native(row: Mapping[str, Any], units: str) -> float | None:
+    display = _to_float(row.get("temperature_display"))
+    if display is not None:
+        return display
+    if units == "fahrenheit":
+        temp_f = _to_float(row.get("temperature_fahrenheit"))
+        if temp_f is not None:
+            return temp_f
+    temp_c = _to_float(row.get("temperature"))
+    if temp_c is None:
+        return None
+    if units == "celsius":
+        return temp_c
+    return (temp_c * (9.0 / 5.0)) + 32.0
 
 
 def _parse_datetime_utc(value: Any) -> datetime | None:
@@ -895,6 +1023,36 @@ def _f_to_native(value_f: float, *, station_units: str) -> float:
     if units == "celsius":
         return value_f * (5.0 / 9.0)
     return value_f
+
+
+def _station_settlement_half_step_c(station_code: str) -> float:
+    if _station_units(station_code) != "celsius":
+        return 0.0
+    report = station_report_calibration(station_code)
+    if report is not None:
+        return report.metar_interval_half_step_c
+    if station_code.strip().upper() == "LFPG":
+        return METAR_INTERVAL_HALF_STEP_C
+    return 0.0
+
+
+def _apply_station_settlement_transform(
+    value: float,
+    *,
+    station_code: str,
+    station_units: str,
+) -> float:
+    if station_units != "celsius":
+        return value
+    report = station_report_calibration(station_code)
+    if report is None or not report.settlement_rounding_c:
+        return value
+    # Match WU-style integer Celsius settlement for international stations.
+    return float(math.floor(value + 0.5))
+
+
+def _looks_like_settlement_integer(value: float, *, tolerance: float = 1e-6) -> bool:
+    return abs(value - round(value)) <= tolerance
 
 
 def _iso_z(value: datetime) -> str:
