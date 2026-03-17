@@ -131,3 +131,4 @@ Optional real-time visibility flags:
 - The project uses a `src/` layout.
 - Install path is editable (`pip install -e ".[dev]"`).
 - Python requirement is pinned to `>=3.11,<3.12`.
+- OpenClaw automation guidance is in `docs/openclaw_weather_automation.md`.

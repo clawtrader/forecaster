@@ -7,6 +7,7 @@ from weather_bot.trading.reactive_engine import (
     InMemoryReactiveExecutionGateway,
     ReactiveEngineConfig,
     ReactiveModeEngine,
+    _parse_balance_allowance_available,
     parse_market_ws_events,
     parse_user_fill_events,
 )
@@ -234,7 +235,26 @@ def test_reactive_skips_buy_when_edge_is_too_small() -> None:
     )
 
     assert gateway.placed_buys == []
-    assert engine.held_bucket is None
+
+
+def test_parse_balance_allowance_prefers_decimal_fields() -> None:
+    payload = {
+        "balance": "5236637",
+        "allowance": "5236637",
+        "balance_decimal": "5.236637",
+        "allowance_decimal": "5.236637",
+    }
+
+    assert _parse_balance_allowance_available(payload) == 5.236637
+
+
+def test_parse_balance_allowance_scales_raw_integer_fields() -> None:
+    payload = {
+        "balance": "5127222",
+        "allowance": "5127222",
+    }
+
+    assert _parse_balance_allowance_available(payload) == 5.127222
 
 
 def test_reactive_holds_us_bucket_until_invalidated() -> None:

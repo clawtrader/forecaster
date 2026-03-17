@@ -1,0 +1,13 @@
+{
+  "current_prices": {
+    "bitcoin": 74689.0,
+    "ethereum": 2326.52,
+    "solana": 95.04
+  },
+  "last_updated_utc": "2026-03-17T19:46:08.210474+00:00",
+  "previous_prices": {
+    "bitcoin": 74571.0,
+    "ethereum": 2331.18,
+    "solana": 95.02
+  }
+}

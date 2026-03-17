@@ -137,8 +137,28 @@ class ReactiveExecutionGateway(Protocol):
     ) -> str | None:
         """Place immediate sell order."""
 
+    def place_limit_sell(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> str | None:
+        """Place resting take-profit sell order."""
+
     def cancel_market_orders(self, condition_id: str) -> None:
         """Cancel all open orders for one market."""
+
+    def is_order_open(
+        self,
+        *,
+        order_id: str,
+        condition_id: str,
+        token_id: str | None = None,
+    ) -> bool | None:
+        """Return whether an order is still open, if it can be determined."""
 
 
 @dataclass(slots=True)
@@ -146,10 +166,15 @@ class InMemoryReactiveExecutionGateway:
     """Local dry-run gateway for tests and development."""
 
     books: dict[str, TopOfBook] = field(default_factory=dict)
+    book_depths: dict[str, tuple[float, float]] = field(default_factory=dict)
     placed_buys: list[tuple[str, float, float, str]] = field(default_factory=list)
     placed_market_buys: list[tuple[str, float, str]] = field(default_factory=list)
     placed_sells: list[tuple[str, float]] = field(default_factory=list)
+    placed_limit_sells: list[tuple[str, float, float, str, bool]] = field(default_factory=list)
     canceled_markets: list[str] = field(default_factory=list)
+    collateral_available_usdc: float | None = 1_000.0
+    token_sellable_shares: dict[str, float] = field(default_factory=dict)
+    open_order_ids: set[str] = field(default_factory=set)
 
     def websocket_auth(self) -> UserWsAuth:
         return UserWsAuth(api_key="dry", secret="dry", passphrase="dry")
@@ -157,13 +182,38 @@ class InMemoryReactiveExecutionGateway:
     def get_top_of_book(self, token_ids: Sequence[str]) -> Mapping[str, TopOfBook]:
         return {token_id: self.books[token_id] for token_id in token_ids if token_id in self.books}
 
-    def set_book(self, token_id: str, *, bid: float | None, ask: float | None) -> None:
+    def get_order_book_summary(self, token_id: str, levels: int = 5) -> Mapping[str, float] | None:
+        del levels
+        top = self.books.get(token_id)
+        if top is None or top.best_bid is None or top.best_ask is None:
+            return None
+        bid_depth_usd, ask_depth_usd = self.book_depths.get(token_id, (0.0, 0.0))
+        midpoint = (top.best_bid + top.best_ask) / 2.0
+        spread_pct = (top.best_ask - top.best_bid) / midpoint if midpoint > 0 else 0.0
+        return {
+            "best_bid": top.best_bid,
+            "best_ask": top.best_ask,
+            "spread_pct": spread_pct,
+            "bid_depth_usd": bid_depth_usd,
+            "ask_depth_usd": ask_depth_usd,
+        }
+
+    def set_book(
+        self,
+        token_id: str,
+        *,
+        bid: float | None,
+        ask: float | None,
+        bid_depth_usd: float = 0.0,
+        ask_depth_usd: float = 0.0,
+    ) -> None:
         self.books[token_id] = TopOfBook(
             token_id=token_id,
             best_bid=bid,
             best_ask=ask,
             as_of_utc=datetime.now(UTC).isoformat(),
         )
+        self.book_depths[token_id] = (bid_depth_usd, ask_depth_usd)
 
     def place_limit_buy(
         self,
@@ -174,7 +224,9 @@ class InMemoryReactiveExecutionGateway:
         client_order_id: str,
     ) -> str:
         self.placed_buys.append((token_id, price, size, client_order_id))
-        return f"dry-buy-{len(self.placed_buys)}"
+        order_id = f"dry-buy-{len(self.placed_buys)}"
+        self.open_order_ids.add(order_id)
+        return order_id
 
     def place_market_buy(
         self,
@@ -196,8 +248,39 @@ class InMemoryReactiveExecutionGateway:
         self.placed_sells.append((token_id, size))
         return f"dry-sell-{len(self.placed_sells)}"
 
+    def place_limit_sell(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> str:
+        self.placed_limit_sells.append((token_id, price, size, client_order_id, post_only))
+        order_id = f"dry-limit-sell-{len(self.placed_limit_sells)}"
+        self.open_order_ids.add(order_id)
+        return order_id
+
     def cancel_market_orders(self, condition_id: str) -> None:
+        self.open_order_ids.clear()
         self.canceled_markets.append(condition_id)
+
+    def is_order_open(
+        self,
+        *,
+        order_id: str,
+        condition_id: str,
+        token_id: str | None = None,
+    ) -> bool:
+        del condition_id, token_id
+        return order_id in self.open_order_ids
+
+    def get_collateral_available_usdc(self) -> float | None:
+        return self.collateral_available_usdc
+
+    def get_token_sellable_shares(self, token_id: str) -> float | None:
+        return self.token_sellable_shares.get(token_id)
 
 
 class PyClobExecutionGateway:
@@ -217,13 +300,24 @@ class PyClobExecutionGateway:
     ) -> None:
         try:
             from py_clob_client.client import ClobClient
-            from py_clob_client.clob_types import ApiCreds, MarketOrderArgs, OrderArgs, OrderType
+            from py_clob_client.clob_types import (
+                ApiCreds,
+                AssetType,
+                BalanceAllowanceParams,
+                MarketOrderArgs,
+                OpenOrderParams,
+                OrderArgs,
+                OrderType,
+            )
             from py_clob_client.order_builder.constants import BUY, SELL
         except ImportError as exc:  # pragma: no cover - dependency guard
             raise RuntimeError(
                 "py-clob-client is required. Install it with: .venv/bin/pip install py-clob-client"
             ) from exc
 
+        self._AssetType = AssetType
+        self._BalanceAllowanceParams = BalanceAllowanceParams
+        self._OpenOrderParams = OpenOrderParams
         self._OrderArgs = OrderArgs
         self._MarketOrderArgs = MarketOrderArgs
         self._OrderType = OrderType
@@ -276,7 +370,12 @@ class PyClobExecutionGateway:
     def get_top_of_book(self, token_ids: Sequence[str]) -> Mapping[str, TopOfBook]:
         books: dict[str, TopOfBook] = {}
         for token_id in token_ids:
-            raw_book = self._client.get_order_book(_normalize_token_id(token_id))
+            try:
+                raw_book = self._client.get_order_book(_normalize_token_id(token_id))
+            except Exception as exc:
+                if _is_missing_order_book_error(exc):
+                    continue
+                raise
             best_bid = _best_price(getattr(raw_book, "bids", None), pick="max")
             best_ask = _best_price(getattr(raw_book, "asks", None), pick="min")
             books[token_id] = TopOfBook(
@@ -286,6 +385,32 @@ class PyClobExecutionGateway:
                 as_of_utc=datetime.now(UTC).isoformat(),
             )
         return books
+
+    def get_order_book_summary(self, token_id: str, levels: int = 5) -> Mapping[str, float] | None:
+        try:
+            raw_book = self._client.get_order_book(_normalize_token_id(token_id))
+        except Exception as exc:
+            if _is_missing_order_book_error(exc):
+                return None
+            raise
+        bids = _normalize_order_levels(getattr(raw_book, "bids", None))
+        asks = _normalize_order_levels(getattr(raw_book, "asks", None))
+        if not bids or not asks:
+            return None
+
+        best_bid = max(level["price"] for level in bids)
+        best_ask = min(level["price"] for level in asks)
+        midpoint = (best_bid + best_ask) / 2.0
+        spread_pct = (best_ask - best_bid) / midpoint if midpoint > 0 else 0.0
+        bid_depth_usd = sum(level["price"] * level["size"] for level in bids[:levels])
+        ask_depth_usd = sum(level["price"] * level["size"] for level in asks[:levels])
+        return {
+            "best_bid": best_bid,
+            "best_ask": best_ask,
+            "spread_pct": spread_pct,
+            "bid_depth_usd": bid_depth_usd,
+            "ask_depth_usd": ask_depth_usd,
+        }
 
     def place_limit_buy(
         self,
@@ -341,8 +466,72 @@ class PyClobExecutionGateway:
         response = self._client.post_order(signed, resolved_order_type)
         return _extract_order_id(response)
 
+    def place_limit_sell(
+        self,
+        *,
+        token_id: str,
+        price: float,
+        size: float,
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> str | None:
+        order = self._OrderArgs(
+            token_id=_normalize_token_id(token_id),
+            price=price,
+            size=size,
+            side=self._SELL,
+        )
+        signed = self._client.create_order(order)
+        response = self._client.post_order(signed, self._OrderType.GTC, post_only=post_only)
+        return _extract_order_id(response) or client_order_id
+
     def cancel_market_orders(self, condition_id: str) -> None:
         self._client.cancel_market_orders(market=condition_id)
+
+    def is_order_open(
+        self,
+        *,
+        order_id: str,
+        condition_id: str,
+        token_id: str | None = None,
+    ) -> bool | None:
+        try:
+            params_kwargs: dict[str, Any] = {"market": condition_id}
+            if token_id:
+                params_kwargs["asset_id"] = _normalize_token_id(token_id)
+            orders = self._client.get_orders(self._OpenOrderParams(**params_kwargs))
+        except Exception:
+            return None
+        for order in orders:
+            if not isinstance(order, Mapping):
+                continue
+            current_id = _extract_order_id(order)
+            if current_id == order_id:
+                return True
+        return False
+
+    def get_collateral_available_usdc(self) -> float | None:
+        try:
+            return _parse_balance_allowance_available(
+                self._client.get_balance_allowance(
+                    self._BalanceAllowanceParams(asset_type=self._AssetType.COLLATERAL)
+                )
+            )
+        except Exception:
+            return None
+
+    def get_token_sellable_shares(self, token_id: str) -> float | None:
+        try:
+            return _parse_balance_allowance_available(
+                self._client.get_balance_allowance(
+                    self._BalanceAllowanceParams(
+                        asset_type=self._AssetType.CONDITIONAL,
+                        token_id=_normalize_token_id(token_id),
+                    )
+                )
+            )
+        except Exception:
+            return None
 
     def _resolve_order_type(self, order_type: str) -> Any:
         normalized = order_type.strip().upper()
@@ -1264,6 +1453,25 @@ def _best_price(levels: Any, *, pick: str) -> float | None:
     return max(prices) if pick == "max" else min(prices)
 
 
+def _normalize_order_levels(levels: Any) -> list[dict[str, float]]:
+    if levels is None:
+        return []
+    if not isinstance(levels, list):
+        levels = [levels]
+    normalized: list[dict[str, float]] = []
+    for level in levels:
+        if isinstance(level, Mapping):
+            price = _first_float(level, "price")
+            size = _first_float(level, "size")
+        else:
+            price = _to_float(getattr(level, "price", None))
+            size = _to_float(getattr(level, "size", None))
+        if price is None or size is None:
+            continue
+        normalized.append({"price": price, "size": size})
+    return normalized
+
+
 def _extract_order_id(payload: Any) -> str | None:
     if isinstance(payload, Mapping):
         for key in ("orderID", "order_id", "id"):
@@ -1271,6 +1479,75 @@ def _extract_order_id(payload: Any) -> str | None:
             if value:
                 return str(value)
     return None
+
+
+def _parse_balance_allowance_available(payload: Any) -> float | None:
+    if not isinstance(payload, Mapping):
+        return None
+
+    balance = _parse_balance_allowance_value(
+        payload,
+        decimal_keys=("balance_decimal", "available_balance_decimal"),
+        raw_keys=("available_balance", "balance", "available"),
+    )
+    allowance = _parse_balance_allowance_value(
+        payload,
+        decimal_keys=("allowance_decimal", "available_allowance_decimal"),
+        raw_keys=("available_allowance", "allowance"),
+    )
+    if balance is None and allowance is None:
+        return None
+    if allowance is None:
+        return balance
+    if balance is None:
+        return allowance
+    return min(balance, allowance)
+
+
+def _parse_balance_allowance_value(
+    payload: Mapping[str, Any],
+    *,
+    decimal_keys: Sequence[str],
+    raw_keys: Sequence[str],
+) -> float | None:
+    for key in decimal_keys:
+        value = payload.get(key)
+        parsed = _to_float(value)
+        if parsed is not None:
+            return parsed
+
+    for key in raw_keys:
+        value = payload.get(key)
+        parsed = _parse_scaled_balance_value(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _parse_scaled_balance_value(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if "." in text:
+            return _to_float(text)
+        if text.isdigit():
+            return int(text) / 1_000_000.0
+        return _to_float(text)
+    if isinstance(value, int):
+        return value / 1_000_000.0
+    if isinstance(value, float):
+        return value
+    return _to_float(value)
+
+
+def _is_missing_order_book_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    error_msg = getattr(exc, "error_msg", None)
+    rendered = str(error_msg if error_msg is not None else exc).lower()
+    return status_code == 404 and "no orderbook exists" in rendered
 
 
 def _normalize_token_id(token_id: str) -> str:

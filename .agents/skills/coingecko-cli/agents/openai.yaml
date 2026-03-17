@@ -1,0 +1,4 @@
+interface:
+  display_name: "CoinGecko CLI"
+  short_description: "Use CoinGecko CLI within Demo limits"
+  default_prompt: "Use $coingecko-cli to fetch BTC, ETH, and SOL data safely with CoinGecko CLI and stay within the free-plan limits."
